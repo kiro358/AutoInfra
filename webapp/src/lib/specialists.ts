@@ -54,7 +54,8 @@ export type SpecialistId =
   | 'S2-wm-table-miner'
   | 'S4-col-frag'
   | 'dense-raster-tiling'
-  | 'S11-chamber-ogs';
+  | 'S11-chamber-ogs'
+  | 'S12-wm-geometry';
 
 export interface SpecialistEntry {
   id: SpecialistId;
@@ -241,6 +242,22 @@ export const SPECIALIST_REGISTRY: SpecialistEntry[] = [
       'mentions) records diagnostics and forms nothing. Budget <= 8 chamber facts/job. ' +
       'Stage 1 pricing: blank + withheld supplier-price question, never an invented price.',
     killSwitchEnv: 'DISABLE_CHAMBER_OGS',
+    killSwitchKind: 'disable-when-set',
+  },
+  {
+    id: 'S12-wm-geometry',
+    name: 'Watermain geometry (derived lengths, SME scale-off calibration)',
+    families: ['watermain-geometry'],
+    origin: 'PR 77 — pr76 census/design; Keele WM gap ~$43k (lengths not printed, transcripts carry no coordinates)',
+    detector:
+      'A watermain diameter fact with no stated length on a located servicing sheet. Route A: ' +
+      'positioned-text anchors on text/vector sheets. Route B: one dedicated per-tile coordinate-' +
+      'grounding pass over the servicing page tiles on raster sheets (whole-sheet grounding proven ' +
+      'bad, pr76). Calibration: >=2 length-labelled reference runs on the same sheet, spread <=7% ' +
+      'prices, 7-15% prices with loud uncertainty flag, else withhold + flag. Derived lengths ' +
+      'rounded up, provenance-labelled in AUDIT; stated length always beats derived. Specials from ' +
+      'the same pass cross-checked against route bends; disagreement flags, never invents.',
+    killSwitchEnv: 'DISABLE_WM_GEOMETRY',
     killSwitchKind: 'disable-when-set',
   },
 ];

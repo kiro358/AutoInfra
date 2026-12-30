@@ -4,6 +4,7 @@ import { ExtractionResult, GlobalParams, WithheldItem } from './types';
 import { DEFAULT_PARAMS, TEMPLATE_LAYOUT, RowBlock, blockCapacity } from './constants';
 import { standardFeeKind } from './costing-rules';
 import { classifySystems, groupBySystem, SystemClassification } from './system-classification';
+import { isManholeProxyChamber } from './chamber-ogs';
 import { recalculateWorkbook } from './formula-evaluator';
 
 import fs from 'fs';
@@ -49,7 +50,7 @@ export async function populateTemplate(
   // under a guessed system: they get their own UNSPECIFIED section, a warning,
   // and an AUDIT note (see system-classification.ts for the evidence rules).
   const classification = classifySystems(extraction.manholes, extraction.sewers);
-  const unspecifiedStructures = classification.structureSystems.filter((c) => c === 'UNKNOWN').length;
+  const unspecifiedStructures = classification.structureSystems.filter((c, i) => c === 'UNKNOWN' && !isManholeProxyChamber(extraction.manholes[i].description)).length;
   const unspecifiedRuns = extraction.sewers.filter(
     (s, i) => !s.isLineItem && classification.sewerSystems[i] === 'UNKNOWN'
   ).length;
@@ -174,8 +175,9 @@ function addAuditSheet(
     if (s11 && (s11.fired > 0 || (s11.detail?.suspect ?? 0) > 0)) {
       ws.getCell(`A${row++}`).value =
         `Chamber/OGS (S11): ${s11.detail?.formed ?? 0} formed, ${s11.detail?.enriched ?? 0} enriched, ` +
-        `${s11.detail?.suspect ?? 0} suspect mention(s) recorded only — formed rows carry no price; ` +
-        `enter supplier prices (see withheld questions).`;
+        `${s11.detail?.suspect ?? 0} suspect mention(s) recorded only — JF/valve/BFP rows are ` +
+        `manhole-proxy priced in the separate CHAMBERS section (flagged); other chamber rows ` +
+        `carry no price, enter supplier prices (see withheld questions).`;
     }
     const fmtCounts = (c: { structures: number; sewers: number; watermain: number; catchbasins: number }) =>
       `${c.structures} structures / ${c.sewers} sewer runs / ${c.watermain} watermain / ${c.catchbasins} catchbasin groups`;
@@ -203,8 +205,10 @@ function addAuditSheet(
     ws.getCell(`A${row++}`).value =
       'Totals below are calculated server-side and stored in the file (formulas stay live in Excel). Any section named below is NOT fully priced — its total understates the job until the blank prices/lengths are entered.';
     const unpriced: string[] = [];
-    const chamberRows = extraction.manholes.filter((m) => m.structureType === 'CHAMBER' || m.structureType === 'OGS');
+    const chamberRows = extraction.manholes.filter((m) => (m.structureType === 'CHAMBER' || m.structureType === 'OGS') && !isManholeProxyChamber(m.description));
     if (chamberRows.length > 0) unpriced.push(`MANHOLES: ${chamberRows.length} chamber/OGS row(s) blank-price (supplier price required): ${chamberRows.map((m) => m.description).join(', ')}`);
+    const proxyRows = extraction.manholes.filter((m) => isManholeProxyChamber(m.description));
+    if (proxyRows.length > 0) unpriced.push(`CHAMBERS: ${proxyRows.length} row(s) priced as regular manholes (PROXY — confirm supplier price): ${proxyRows.map((m) => m.description).join(', ')}`);
     const noDepth = extraction.manholes.filter((m) => m.structureType !== 'CHAMBER' && m.structureType !== 'OGS' && !(m.depth != null && m.depth > 0));
     if (noDepth.length > 0) unpriced.push(`MANHOLES: ${noDepth.length} structure(s) with no depth — precast not priced: ${noDepth.map((m) => m.description).join(', ')}`);
     const blankWm = extraction.watermain.filter((w) => !(w.length > 0));
@@ -461,10 +465,14 @@ function fillManholes(
   // grouped into the estimator's STORM / SANITARY sections (unclassed last,
   // under UNSPECIFIED). Within a section the facts' order is preserved.
   const groups = groupBySystem(extraction.manholes, classification.structureSystems);
+  // PR75: JF/valve/BFP keep separate — never filed storm/sanitary.
+  const proxy = extraction.manholes.filter((m) => isManholeProxyChamber(m.description));
+  const notProxy = (arr: typeof extraction.manholes) => arr.filter((m) => !isManholeProxyChamber(m.description));
   const plan = planSections(workbook, layout.manholes, [
-    { heading: 'STORM', items: groups.storm },
-    { heading: 'SANITARY', items: groups.sanitary },
-    { heading: 'UNSPECIFIED', items: groups.unspecified },
+    { heading: 'STORM', items: notProxy(groups.storm) },
+    { heading: 'SANITARY', items: notProxy(groups.sanitary) },
+    { heading: 'CHAMBERS — MANHOLE-PROXY PRICED ⚠ CONFIRM SUPPLIER PRICE', items: proxy },
+    { heading: 'UNSPECIFIED', items: notProxy(groups.unspecified) },
   ]);
   if (plan.droppedItems > 0) {
     warnOverflow(extraction, 'structures', extraction.manholes.length, plan.placedItems);

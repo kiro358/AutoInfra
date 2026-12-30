@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { detectChamberLine, applyChamberOgs, ChamberCandidate } from './chamber-ogs';
+import { detectChamberLine, applyChamberOgs, ChamberCandidate, isManholeProxyChamber } from './chamber-ogs';
 import { parseStructureLabel } from './callout-parser';
 import { isSpecialistDisabled, specialistEntry } from './specialists';
 import { TakeoffFacts } from './types';
@@ -112,6 +112,22 @@ describe('applyChamberOgs', () => {
     expect(out.structures).toHaveLength(1);
     expect(out.structures[0]).toMatchObject({ chamberShape: 'A', structureType: 'OGS' });
     expect(out.withheld?.some((w) => w.field === 'price')).toBe(true);
+  });
+  it('PR75 proxy predicate: JF/valve/BFP yes, CULTEC/EF/tank no', () => {
+    for (const d of ['JF 4-1-1','JF4','VALVE CHAMBER','VALVE CHAMBER 1','BFP','BACKFLOW PREVENTER'])
+      expect(isManholeProxyChamber(d)).toBe(true);
+    for (const d of ['CULTEC 150XLHD','EF 04','STORAGE TANK','MH 8','METER CHAMBER 1'])
+      expect(isManholeProxyChamber(d)).toBe(false);
+  });
+  it('PR75 proxy rows get flagged manhole-proxy price question, CULTEC stays blank', () => {
+    const { facts: out } = applyChamberOgs(facts([]),
+      [cand('JELLYFISH JF4-1-1')!, cand('BFP')!, cand('CULTEC RECHARGER 150XLHD')!]);
+    const q = (e: string) => out.withheld?.find((w) => w.entity === e && w.field === 'price');
+    expect(q('JF 4-1-1')).toMatchObject({ kind: 'defaulted' });
+    expect(q('JF 4-1-1')?.question).toContain('MANHOLE-PROXY');
+    expect(q('BFP')?.question).toContain('MANHOLE-PROXY');
+    expect(q('CULTEC 150XLHD')).toMatchObject({ kind: 'withheld' });
+    expect(q('CULTEC 150XLHD')?.question).toContain('price left blank');
   });
   it('kill switch registered as DISABLE_CHAMBER_OGS', () => {
     expect(specialistEntry('S11-chamber-ogs').killSwitchEnv).toBe('DISABLE_CHAMBER_OGS');

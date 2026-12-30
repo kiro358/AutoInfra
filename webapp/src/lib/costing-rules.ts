@@ -19,6 +19,7 @@ import {
   WithheldItem,
 } from './types';
 import { snapToMHSize } from './geometry';
+import { isManholeProxyChamber } from './chamber-ogs';
 import { assessConfidence } from './confidence';
 import { TEMPLATE_LAYOUT, blockCapacity, MH_DIAMETERS } from './constants';
 import { classifySystems, nonEmptySectionCount } from './system-classification';
@@ -340,6 +341,19 @@ export function priceTakeoff(
     // A chamber system (Cultec, StormTech) is not a precast manhole: giving it a diameter
     // makes the template price it as one. It is priced by hand (see chamberWarning).
     const isChamber = st.structureType === 'CHAMBER' || st.structureType === 'OGS';
+    // PR75 (Kiro 2026-12-30): JF / valve chamber / BFP price as regular
+    // manholes (proxy, flagged, separate section). CULTEC etc. stay blank.
+    const isProxy = isManholeProxyChamber(st.description);
+    if (isProxy && (depth == null || depth <= 0)) {
+      // Census: valve/BFP truth depth 3.0m (Keele + 060); JF varies and
+      // normally carries elevations. Default only when nothing was read.
+      depth = 3.0;
+      withheld.push({
+        entity: st.description, field: 'depth', kind: 'defaulted',
+        question: `⚠ MANHOLE-PROXY: no depth/elevations read for ${st.description} — priced as a regular manhole at the 3.0m census default depth. Confirm depth and supplier price.`,
+        defaultApplied: { value: 3.0, source: 'PR75 proxy default: valve/BFP truth depth 3.0m (Keele, 060 census)' },
+      });
+    }
     // The size stated on the drawing ("MH 2 (1800mmØ)") wins; inferring from connected
     // pipes is the fallback, and it can only ever under-size (a 300mm pipe says 1200).
     // Only a real manhole size counts as stated: a misread "(180mmØ)" for 1800 would price a
@@ -348,16 +362,19 @@ export function priceTakeoff(
     if (st.diameter && !stated) {
       sizeWarnings.push(`${st.description}: stated size ${st.diameter}mm is not a manhole size — sized from connected pipes instead; check the drawing.`);
     }
-    const diameter = isChamber
+    const diameter = isChamber && !isProxy
       ? null
       : stated
       ? stated
-      : desc.includes('DCBMH') ? 1500 : snapToMHSize(effectivePipeOutDia);
+      : desc.includes('DCBMH') ? 1500
+      : effectivePipeOutDia > 0 ? snapToMHSize(effectivePipeOutDia)
+      : isProxy && /VALVE\s+CHAMBER|BFP|BACKFLOW/.test(desc) ? 1500
+      : snapToMHSize(effectivePipeOutDia);
 
     // An unstated diameter is never a read value: record how it was arrived
     // at (convention for DCBMH, derivation from the connected pipes, or the
     // bare fallback invention) so the AUDIT sheet can show it.
-    if (!isChamber && !stated && diameter !== null) {
+    if ((!isChamber || isProxy) && !stated && diameter !== null) {
       if (desc.includes('DCBMH')) {
         withheld.push({
           entity: st.description,

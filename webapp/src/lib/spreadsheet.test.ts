@@ -244,16 +244,18 @@ describe('populateTemplate — watermain', () => {
 
 describe('populateTemplate — 460 Bayly St E regressions', () => {
   it('writes the discount in each template\'s own convention', async () => {
-    // SHORT: precast is *(1-F$5); LONG: *(100-F$5)/100.
+    // PR74: discount is percent points as written on the desired sheet
+    // (Keele F5 = 0.4, LONG formula (100-F5)/100 -> factor 0.996).
+    // SHORT precast is *(1-F$5), so SHORT gets 0.004 — same factor.
     const short = await build(facts({ structures: [st('MH 1')] }));
     expect(short.ex.templateType).toBe('SHORT');
-    expect(val(short.wb, 'MANHOLES (1)', 'F5')).toBe(PARAMS.manholes.discount);
+    expect(val(short.wb, 'MANHOLES (1)', 'F5')).toBeCloseTo(PARAMS.manholes.discount / 100);
     // SHORT's catchbasin factor no longer reads the fraction as a percent.
     expect(formulaOf(short.wb.getWorksheet('MANHOLES (1)')!, 'L6')).toBe('(1-F5)*I3*I4');
 
     const long = await build(facts({ structures: Array.from({ length: 40 }, (_, i) => st(`MH ${i + 1}`)) }));
     expect(long.ex.templateType).toBe('LONG');
-    expect(val(long.wb, 'MANHOLES (1)', 'F5')).toBeCloseTo(PARAMS.manholes.discount * 100);
+    expect(val(long.wb, 'MANHOLES (1)', 'F5')).toBeCloseTo(PARAMS.manholes.discount);
   });
 
   it('never writes half an elevation pair (it makes a negative depth and #N/A totals)', async () => {

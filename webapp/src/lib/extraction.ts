@@ -33,7 +33,6 @@ import {
   WM_HOOK_MAX_CALLS_PER_JOB,
 } from './wm-table-hook';
 import { mergeTakeoffs, dropSpecNoteStructures, clampImplausibleCatchbasinGroups, reconcileTakeoff } from './reconcile';
-import { classifyFailure, logEvent, recordDecision } from './observability';
 import { appendCoverageWarnings } from './coverage-checks';
 import { appendPhysicsWarnings } from './physics-checks';
 import { withConfidence } from './confidence';
@@ -42,7 +41,7 @@ import { verifyStructureProvenance } from './provenance';
 import { assembleTextTakeoff } from './text-takeoff';
 import {
   wmGeometryNeeded, applyWmGeometry, deriveWmLengths, planTiles,
-  buildWmGeometryPrompt, parseWmGeometryResponse, WM_GEOMETRY_ID,
+  buildWmGeometryPrompt, parseWmGeometryResponse, calibrationReport, WM_GEOMETRY_ID,
 } from './wm-geometry';
 import { extractVectorTakeoff, type VectorVerifier } from './vector-takeoff';
 import { callWithRetryBudget, retryBudgetConfigFromEnv } from './execution-budget';
@@ -693,12 +692,6 @@ const extractionFailures = new AsyncLocalStorage<string[]>();
 function recordCallFailure(what: string, err: unknown): void {
   const msg = err instanceof Error ? err.message : String(err);
   extractionFailures.getStore()?.push(`${what}: ${msg}`);
-  logEvent('ERROR', 'extraction.call_failed', {
-    what,
-    failureKind: classifyFailure(err),
-    errorMessage: msg,
-  });
-  recordDecision({ kind: 'fallback', reason: classifyFailure(err), detail: `Model/render call failed: ${what}: ${msg}` });
 }
 
 export function countEntities(facts: TakeoffFacts): number {
@@ -1435,8 +1428,6 @@ async function extractFromPDFInner(
       }
       if (modelFallback.trips.length > 0) {
         console.warn(`      [extraction.ts] Model probe tripped the fallback before the first call: ${modelFallback.trips.map((t) => `${t.role} ${t.from} → ${t.to}`).join('; ')}.`);
-        logEvent('WARNING', 'model.fallback_tripped', { source: 'probe', trips: modelFallback.trips });
-        for (const t of modelFallback.trips) recordDecision({ kind: 'fallback', reason: 'model-not-found', detail: `Probe: ${t.role} ${t.from} unavailable, fell back to ${t.to}` });
       }
     } catch (e: any) {
       console.warn(`      [extraction.ts] Model availability probe failed unexpectedly (${e?.message ?? e}); proceeding on the configured models.`);
@@ -2426,6 +2417,11 @@ async function extractFromPDFInner(
           const { references, routes } = parseWmGeometryResponse(tryParseJSONWithRepair(text), plan);
           const measurements = deriveWmLengths(routes, references);
           const outcome = applyWmGeometry(factsIn, measurements, 'B-tile-grounding');
+          if (outcome.fired === 0) {
+            const report = calibrationReport(references);
+            outcome.facts.warnings = [...(outcome.facts.warnings ?? []),
+              `S12 WM geometry: derived length withheld (references=${report.usable}, calibration spread=${report.spread == null ? 'n/a' : (report.spread * 100).toFixed(1) + '%'}, routes=${routes.length}) — watermain length left blank for manual scaling.`];
+          }
           console.log(`      [extraction.ts] S12 WM geometry p${page}: ${references.length} reference(s), ${routes.length} route(s), ${measurements.length} measurement(s), fired=${outcome.fired}.`);
           return outcome.facts;
         } catch (e) {

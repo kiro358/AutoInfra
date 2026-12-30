@@ -197,6 +197,16 @@ export interface StructureFact {
   /** Structure size as stated on the drawing ("MH 2 (1800mmØ)"), in mm. When present it
    *  beats the size inferred from connected pipes. */
   diameter?: number | null;
+  /** S11 chamber/OGS (PR70): verbatim system designation ("150XLHD",
+   *  "JF 4-1-1", "STC 4000") when the structure is a chamber system. */
+  systemModel?: string | null;
+  /** S11 row shape: A OGS/JF structure row, B chamber field/tank lump
+   *  row, C valve/meter/BFP chamber (pr67 census). */
+  chamberShape?: 'A' | 'B' | 'C' | null;
+  /** Stated bed/system area (m²) / storage volume (m³), when the
+   *  drawing states them. Never derived. */
+  bedAreaM2?: number | null;
+  storageVolumeM3?: number | null;
   source?: FactSource;
 }
 

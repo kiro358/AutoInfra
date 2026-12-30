@@ -308,7 +308,7 @@ export function priceTakeoff(
     const desc = (st.description || '').toUpperCase();
     // A chamber system (Cultec, StormTech) is not a precast manhole: giving it a diameter
     // makes the template price it as one. It is priced by hand (see chamberWarning).
-    const isChamber = st.structureType === 'CHAMBER';
+    const isChamber = st.structureType === 'CHAMBER' || st.structureType === 'OGS';
     // The size stated on the drawing ("MH 2 (1800mmØ)") wins; inferring from connected
     // pipes is the fallback, and it can only ever under-size (a 300mm pipe says 1200).
     // Only a real manhole size counts as stated: a misread "(180mmØ)" for 1800 would price a

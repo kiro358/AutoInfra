@@ -13,6 +13,7 @@ import {
   structureDescription, chamberWarning,
 } from './callout-parser';
 import { isSpecialistDisabled } from './specialists';
+import { applyChamberOgs, detectChamberLine, ChamberCandidate, ChamberSuspect, CHAMBER_OGS_ID } from './chamber-ogs';
 import { reconcileTakeoff } from './reconcile';
 import { withConfidence } from './confidence';
 import { appendPhysicsWarnings } from './physics-checks';
@@ -146,6 +147,9 @@ export function assembleTextTakeoff(
   // transcript assembler's convention); unset reproduces the registry
   // default (the specialist is on).
   const colFragEnabled = !isSpecialistDisabled('S4-col-frag');
+  const s11Disabled = isSpecialistDisabled('S11-chamber-ogs');
+  const chamberCandidates: ChamberCandidate[] = [];
+  const chamberSuspects: ChamberSuspect[] = [];
   let colFragJoins = 0;
   const structures: StructureFact[] = [];
   const warnings: string[] = [];
@@ -161,6 +165,16 @@ export function assembleTextTakeoff(
     for (const table of detectTables(page)) sewers.push(...tableToSewers(table, page.page));
 
     const lines = mergeLines(page.items, colFragEnabled, () => { colFragJoins++; });
+    // S11 chamber/OGS census over the page's merged lines (PR70).
+    if (!s11Disabled) {
+      const texts = lines.map((l) => l.text);
+      for (const line of lines) {
+        const hit = detectChamberLine(line.text, texts);
+        if (!hit) continue;
+        if ('candidate' in hit) chamberCandidates.push({ ...hit.candidate, page: page.page });
+        else chamberSuspects.push(hit.suspect);
+      }
+    }
 
     // Step 2: classify each merged line. Step 4 (filter existing) is applied inline.
     const liveStructures: { parsed: ParsedStructure; x: number; y: number; topElevation: number | null; inverts: number[]; evidence: string }[] = [];
@@ -309,10 +323,15 @@ export function assembleTextTakeoff(
     };
   }
 
-  return appendPhysicsWarnings(withConfidence(reconcileTakeoff({
+  const reconciled = reconcileTakeoff({
     projectName, jobNumber: '', date: '',
     structures, catchbasins, sewers, watermain,
     watermainSpecials: [], watermainValves: [],
     confidence: 1, warnings, withheld,
-  })));
+  });
+  const s11 = s11Disabled
+    ? { facts: reconciled, firing: null }
+    : applyChamberOgs(reconciled, chamberCandidates, chamberSuspects);
+  if (statsOut && s11.firing) statsOut.specialists[CHAMBER_OGS_ID] = s11.firing;
+  return appendPhysicsWarnings(withConfidence(s11.facts));
 }

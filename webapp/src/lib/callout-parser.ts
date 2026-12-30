@@ -572,7 +572,9 @@ const LEADING_EX_RE = /^\s*EX(?:IST(?:ING)?)?\.?\s/i;
 const SAN_SYSTEM_RE = /\bSAN(?:ITARY|MH)?\b/i;
 const STM_SYSTEM_RE = /\b(?:STM|STORM|STMH)\b/i;
 // Cultec spells its chamber models as product names: "RECHARGER 902HD", "CONTACTOR 100HD".
-const CULTEC_PRODUCT_RE = /\b(?:RECHARGER|CONTACTOR)\s*(\d{2,4})\s*-?\s*HD\b/i;
+// PR70: the XL grade ("RECHARGER 150XLHD", Keele) is the same product line;
+// the old HD-only pattern missed Keele's biggest line item entirely (pr67).
+const CULTEC_PRODUCT_RE = /\b(?:RECHARGER|CONTACTOR)\s*(\d{2,4})\s*-?\s*(XL)?HD\b/i;
 
 function structureSystem(prefix: string, kind: string): 'SAN' | 'STM' | null {
   if (kind === 'SANMH' || SAN_SYSTEM_RE.test(prefix)) return 'SAN';
@@ -641,7 +643,7 @@ export function parseStructureLabel(line: string): ParsedStructure | null {
 
   const cultec = CULTEC_PRODUCT_RE.exec(line);
   if (cultec) {
-    return { label: `${cultec[1]} HD`, kind: 'CHAMBER', diameterMm: null, existing: LEADING_EX_RE.test(line) };
+    return { label: `${cultec[1]} ${cultec[2] ? 'XL' : ''}HD`, kind: 'CHAMBER', diameterMm: null, existing: LEADING_EX_RE.test(line) };
   }
 
   const chamber = CHAMBER_RE.exec(line);

@@ -18,6 +18,7 @@ import {
 } from './callout-parser';
 import { reconcileTakeoff } from './reconcile';
 import { isSpecialistDisabled } from './specialists';
+import { applyChamberOgs, detectChamberLine, ChamberCandidate, ChamberSuspect, CHAMBER_OGS_ID } from './chamber-ogs';
 import { withConfidence } from './confidence';
 import { appendCoverageWarnings } from './coverage-checks';
 import { appendPhysicsWarnings } from './physics-checks';
@@ -1043,6 +1044,9 @@ export function assembleTranscriptTakeoff(
   const s6Disabled = isSpecialistDisabled('S6-detached-elevation');
   const s7Disabled = isSpecialistDisabled('S7-enumeration-scope');
   const s4Disabled = isSpecialistDisabled('S4-col-frag');
+  const s11Disabled = isSpecialistDisabled('S11-chamber-ogs');
+  const chamberCandidates: ChamberCandidate[] = [];
+  const chamberSuspects: ChamberSuspect[] = [];
   const out: Sink = {
     structures: [],
     catchbasinLabels: new Map(),
@@ -1075,6 +1079,20 @@ export function assembleTranscriptTakeoff(
     prevTileNum = tile.tile;
     for (const block of usableBlocks(tile)) {
       const joined = joinBlockLines(block, !s4Disabled, () => { out.stats.colFragJoins++; });
+      // S11 chamber/OGS (PR70): candidate/suspect census over the block's
+      // lines with block context (stated area/volume/elevations). Forming
+      // happens after reconcile, against the final structure set.
+      if (!s11Disabled) {
+        for (const line of joined) {
+          const cells = line.includes(' | ') ? line.split(' | ').map((c) => c.trim()) : [line];
+          for (const cell of cells) {
+            const hit = detectChamberLine(cell, joined);
+            if (!hit) continue;
+            if ('candidate' in hit) chamberCandidates.push({ ...hit.candidate, tile: tile.tile });
+            else chamberSuspects.push(hit.suspect);
+          }
+        }
+      }
 
       // Coverage bookkeeping: every label the grammar can see in this block,
       // including schedule-row cells the assembly deliberately does not
@@ -1236,12 +1254,17 @@ export function assembleTranscriptTakeoff(
 
   // Step 5: cross-tile duplicates (10% tile overlap) die here — structures by
   // label, runs by the exact-signature/dual-label rules.
-  const reconciled = reconcileTakeoff({
+  const reconciledBase = reconcileTakeoff({
     projectName, jobNumber: '', date: '',
     structures: out.structures, catchbasins, sewers: out.sewers, watermain: out.watermain,
     watermainSpecials: [], watermainValves: [],
     confidence: 1, warnings, withheld: out.withheld,
   });
+  // S11 forming/enrichment against the reconciled set (dedup + budget).
+  const s11 = s11Disabled
+    ? { facts: reconciledBase, firing: null }
+    : applyChamberOgs(reconciledBase, chamberCandidates, chamberSuspects);
+  const reconciled = s11.facts;
 
   // PR47 Phase 1: compose the specialist firing records for diagnostics
   // (see specialists.ts). Counting only — the records describe this
@@ -1281,6 +1304,7 @@ export function assembleTranscriptTakeoff(
             },
           }
         : {}),
+      ...(s11.firing ? { [CHAMBER_OGS_ID]: s11.firing } : {}),
     };
   }
 

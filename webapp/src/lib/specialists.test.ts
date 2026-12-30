@@ -51,7 +51,7 @@ const byLabel = (facts: ReturnType<typeof assembleTranscriptTakeoff>, want: stri
   facts.structures.find((x) => x.description.replace(/\s/g, '') === want);
 
 describe('specialist registry (PR47 Phase 1)', () => {
-  it('registers exactly the six formalised proto-specialists plus S2 (PR48), S4 (PR58) and dense-raster-tiling (PR66)', () => {
+  it('registers exactly the six formalised proto-specialists plus S2 (PR48), S4 (PR58), dense-raster-tiling (PR66) and S11 (PR70)', () => {
     expect(SPECIALIST_REGISTRY.map((s) => s.id)).toEqual([
       'S6-detached-elevation',
       'S7-enumeration-scope',
@@ -62,6 +62,7 @@ describe('specialist registry (PR47 Phase 1)', () => {
       'S2-wm-table-miner',
       'S4-col-frag',
       'dense-raster-tiling',
+      'S11-chamber-ogs',
     ]);
   });
 

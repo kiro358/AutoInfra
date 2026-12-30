@@ -103,7 +103,7 @@ export async function readTruthFacts(xlsxPath: string, projectName: string): Pro
           // CULTEC/STC/BFP) with blank physicals were invisible to the ruler
           // (Shape-B lump rows, Keele CULTEC) — count them as structures.
           (/\b(D?CBMH|DI?CB|MH|CB|HS|OS|CHAMBER|JF|OGS|EF|TANK|GALLERY|CULTEC|STC|BFP)\b/i.test(label) ||
-            /(?:^|[\s\-/,(])(D?CBMH|DI?CB|STMH|SANMH|MH|CB|EF)[A-Z]*\s*-?\s*\d/i.test(label));
+            /(?:^|[\s\-/,(])(D?CBMH|DI?CB|STMH|SANMH|MH|CB|EF|JF)[A-Z]*\s*-?\s*\d/i.test(label));
         if (hasPhysical || looksLikeStructure) structures.push(s);
       }
       // Catchbasin group block (rows 53-56)

@@ -2351,6 +2351,12 @@ async function extractFromPDFInner(
         factsIn: TakeoffFacts,
         candidatePages: number[],
       ): Promise<TakeoffFacts> => {
+        // Route B shelved after Keele live proof (pr77_evidence.md): lite-model
+        // route tracing returned partial segments (9-14m vs 43m desired) at
+        // good calibration — a wrong priced length is worse than blank+flag.
+        // Re-enable only with a stronger grounding model / route-following
+        // design proven on Keele within +-10% of 79m total.
+        if (process.env.ENABLE_WM_GEOMETRY_ROUTE_B !== 'true') return factsIn;
         if (!wmGeometryNeeded(factsIn) || candidatePages.length === 0) return factsIn;
         try {
           // Servicing page = candidate with the most sewer/WM transcript

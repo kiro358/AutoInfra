@@ -5,7 +5,11 @@
  * model lets the provider downsample each page below legibility, so fine
  * schedule/annotation text becomes unreadable and the model fabricates. Instead
  * we rasterize the located pages at ~150 DPI, split into overlapping JPEG
- * tiles small enough that the model sees the text at full fidelity.
+ * tiles small enough that the model sees the text at full fidelity. A page
+ * whose box is office-paper-sized but whose content is a full-size sheet
+ * (print-to-PDF class) renders at a per-page boosted DPI instead — the
+ * caller decides (extraction.ts denseRasterBoostDpi, PR66); this module
+ * only honours the override.
  *
  * Uses pdfjs-dist (no system deps) + @napi-rs/canvas (prebuilt) so it runs both
  * locally and on Cloud Run without GraphicsMagick/Ghostscript.
@@ -25,6 +29,11 @@ export interface TileOptions {
   tilePx?: number;
   overlapPx?: number;
   maxTilesPerPage?: number;
+  /** Per-page render DPI overrides (PR66 dense-raster tiling): a page
+   *  listed here renders at its own DPI instead of `dpi`. Pages absent
+   *  from the map are untouched, so an empty/absent map reproduces the
+   *  uniform-DPI render exactly. */
+  dpiByPage?: Map<number, number>;
 }
 
 export interface PageTiles {
@@ -57,7 +66,7 @@ export async function renderPdfPagesToTiles(
   pages: number[],
   opts: TileOptions = {}
 ): Promise<PageTiles[]> {
-  const { dpi = 150, tilePx = 1600, overlapPx = 160, maxTilesPerPage = 16 } = opts;
+  const { dpi = 150, tilePx = 1600, overlapPx = 160, maxTilesPerPage = 16, dpiByPage } = opts;
   const lib = await getPdfjs();
   const canvasFactory = new NodeCanvasFactory();
 
@@ -80,7 +89,8 @@ export async function renderPdfPagesToTiles(
       if (pageNum < 1 || pageNum > doc.numPages) continue;
       const page = await doc.getPage(pageNum);
       try {
-        const viewport = page.getViewport({ scale: dpi / 72 });
+        const pageDpi = dpiByPage?.get(pageNum) ?? dpi;
+        const viewport = page.getViewport({ scale: pageDpi / 72 });
         const W = Math.ceil(viewport.width);
         const H = Math.ceil(viewport.height);
         const full = createCanvas(W, H);

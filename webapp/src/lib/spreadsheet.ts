@@ -130,6 +130,16 @@ function addAuditSheet(
         `Tiles: ${t.planned} planned, ${t.rendered ?? '—'} rendered, ${t.transcribed ?? '—'} transcribed` +
         ` (${t.missingAfterRetry ?? 0} lost after retry, ${t.degenerateDiscarded ?? 0} discarded as degenerate, ${t.blocks ?? '—'} transcript blocks).`;
     }
+    // Dense-raster tiling (PR66): image-only office-paper pages (the
+    // print-to-PDF class) were rendered at a boosted DPI so their
+    // tiles carry full-size content density — named per page with the
+    // scale used, so a small-box set is never silently read coarse.
+    const densePages = diag.pages.filter((p) => p.denseRasterDpi != null);
+    if (densePages.length > 0) {
+      ws.getCell(`A${row++}`).value =
+        `Dense-raster tiling: ${densePages.map((p) => `p${p.page} @${p.denseRasterDpi} DPI (${p.tilesPlanned ?? '—'} tiles)`).join(', ')}` +
+        ` — image-only office-paper page(s) (print-to-PDF class) rendered at full-size content density.`;
+    }
     const fmtCounts = (c: { structures: number; sewers: number; watermain: number; catchbasins: number }) =>
       `${c.structures} structures / ${c.sewers} sewer runs / ${c.watermain} watermain / ${c.catchbasins} catchbasin groups`;
     const srcNote = diag.assembly.sources.map((s) => `${s.path}: ${fmtCounts(s.counts)}`).join('; ');

@@ -808,6 +808,52 @@ export function dropHeadwallStructures(structures: StructureFact[]): {
   return { structures: kept, dropped };
 }
 
+
+/**
+ * PR80 WM specials evidence gate. The 2026-12-30 model A/B: stronger
+ * transcription models produced larger, more fragmented transcripts
+ * and the watermain assembly invented specials/valves (Ultimate truth:
+ * 0 specials, 0 valves; Hydrogen/Helium arms gained REDUCER/BEND +
+ * gate valves). A fitting whose stated diameter matches NO formed
+ * watermain diameter on the job has no pipe to attach to — it is a
+ * spec-table read or an invention, not a plan count. Census of cached
+ * corpus facts: 34/38 diameter-bearing specials/valves match a formed
+ * WM diameter; the exceptions are 50mm service items (kept by the
+ * service-size exemption) and one 200mm valve against a 100mm-only
+ * main. Exemptions: no-diameter items (HYDRANT ASSEMBLY, TRACER),
+ * service-size (<=50mm) items, 150mm valves when a hydrant assembly
+ * is present (hydrant lead). No formed watermain at all = cannot
+ * judge, keep everything. Kill switch: DISABLE_WM_SPECIALS_GATE.
+ */
+export function gateWatermainSpecials<T extends { watermain: { pipeDiameter: number | null }[]; watermainSpecials: { specialName: string; quantity: number }[]; watermainValves: { valveSize: string; quantity: number }[] }>(
+  facts: T,
+  env: Record<string, string | undefined> = process.env,
+): { specials: T['watermainSpecials']; valves: T['watermainValves']; dropped: string[] } {
+  const v = env.DISABLE_WM_SPECIALS_GATE;
+  const disabled = v !== undefined && !['', 'false', '0', 'no'].includes(v.trim().toLowerCase());
+  const wmDias = new Set(facts.watermain.map((w) => w.pipeDiameter).filter((d): d is number => d != null && d > 0));
+  if (disabled || wmDias.size === 0) {
+    return { specials: facts.watermainSpecials, valves: facts.watermainValves, dropped: [] };
+  }
+  const hasHydrant = facts.watermainSpecials.some((sp) => /HYDRANT/i.test(sp.specialName));
+  const dropped: string[] = [];
+  const keep = (name: string): boolean => {
+    const dias = [...name.matchAll(/\d{2,4}/g)].map((m) => parseInt(m[0], 10)).filter((d) => d >= 50);
+    if (dias.length === 0) return true;
+    if (dias.every((d) => d <= 50)) return true;
+    // Multi-diameter fittings (tee/reducer) need EVERY diameter to
+    // attach to a formed main — a 300x200 reducer with no 300 main
+    // is invented even though its 200 side matches.
+    if (dias.filter((d) => d > 50).every((d) => wmDias.has(d) || (hasHydrant && d === 150))) return true;
+    if (hasHydrant && dias.includes(150)) return true;
+    dropped.push(name);
+    return false;
+  };
+  const specials = facts.watermainSpecials.filter((sp) => keep(sp.specialName));
+  const valves = facts.watermainValves.filter((vl) => keep(vl.valveSize));
+  return { specials, valves, dropped };
+}
+
 export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
   // 1. structures: merge by normalized label
   const byLabel = new Map<string, StructureFact[]>();
@@ -978,10 +1024,22 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
   const withheld = [...(facts.withheld ?? [])];
   const derivedStructures = deriveStructureDepths(headwall.structures, withheld);
 
+  // PR80: WM specials/valves evidence gate (see gateWatermainSpecials).
+  const wmGate = gateWatermainSpecials({ watermain, watermainSpecials: facts.watermainSpecials ?? [], watermainValves: facts.watermainValves ?? [] });
+  if (wmGate.dropped.length > 0) {
+    recordDecision({ kind: 'drop', reason: 'wm-special-no-matching-main', detail: 'Dropped watermain specials/valves whose diameter matches no formed watermain diameter', count: wmGate.dropped.length, labels: wmGate.dropped.slice(0, 20) });
+    warnings.push(
+      `Dropped ${wmGate.dropped.length} watermain special/valve item(s) whose diameter matches no formed watermain on this job ` +
+        `(spec-table read or invented fitting, not a plan count): ${wmGate.dropped.join(' | ')}. Verify against the drawing.`
+    );
+  }
+
   return {
     ...facts,
     structures: derivedStructures,
     sewers: keptSewers,
+    watermainSpecials: wmGate.specials,
+    watermainValves: wmGate.valves,
     // 3. catchbasins: merge duplicate label groups by type (see mergeCatchbasinGroups)
     catchbasins: cb.catchbasins,
     watermain,

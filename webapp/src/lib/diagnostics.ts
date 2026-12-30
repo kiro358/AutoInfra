@@ -84,6 +84,8 @@ export interface ExtractionDiagnosticsInput {
   provenance?: FactProvenance[];
   /** PR47 Phase 1: per-specialist firing records (see specialists.ts). */
   specialists?: Record<string, SpecialistFiring>;
+  /** PR80 S13: raster routing decision (see types.ts). */
+  modelRouting?: ExtractionDiagnostics['modelRouting'];
 }
 
 /** Assemble the record. Final assembly counts are read from the finished
@@ -100,6 +102,7 @@ export function buildExtractionDiagnostics(input: ExtractionDiagnosticsInput): E
     ...(input.classification ? { classification: input.classification } : {}),
     ...(input.provenance ? { provenance: input.provenance } : {}),
     ...(input.specialists ? { specialists: input.specialists } : {}),
+    ...(input.modelRouting ? { modelRouting: input.modelRouting } : {}),
     assembly: {
       sources: input.sources,
       final: entityCountsByKind(input.finalFacts),

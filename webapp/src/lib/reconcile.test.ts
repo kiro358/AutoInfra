@@ -1160,3 +1160,38 @@ describe('PR27 — fact-layer field completion (derived depths, whole-metre leng
     expect(byLabel.get('VIDEO')).toBe(12.5);
   });
 });
+
+describe('gateWatermainSpecials (PR80)', () => {
+  const wm = (pipeDiameter: number): WatermainFact => ({
+    sizeAndType: `${pipeDiameter}mm`, length: 10, pipeDiameter, ocSc: null, avgCover: null,
+  });
+  it('drops invented specials/valves with no matching main, keeps evidenced ones', async () => {
+    const { gateWatermainSpecials } = await import('./reconcile');
+    const out = gateWatermainSpecials({
+      watermain: [wm(200), wm(150), wm(50)],
+      watermainSpecials: [
+        { specialName: '200*150 TEE', quantity: 1 },
+        { specialName: '300*200 REDUCER', quantity: 1 },
+        { specialName: 'HYDRANT ASSEMBLY', quantity: 2 },
+        { specialName: '50mm Domestic Water Service', quantity: 1 },
+      ],
+      watermainValves: [
+        { valveSize: '200 mm', quantity: 1 },
+        { valveSize: '100 mm', quantity: 2 },
+      ],
+    }, {});
+    expect(out.specials.map((s) => s.specialName)).toEqual(['200*150 TEE', 'HYDRANT ASSEMBLY', '50mm Domestic Water Service']);
+    expect(out.valves.map((v) => v.valveSize)).toEqual(['200 mm']);
+    expect(out.dropped).toEqual(['300*200 REDUCER', '100 mm']);
+  });
+  it('keeps everything when no watermain formed or kill switch set', async () => {
+    const { gateWatermainSpecials } = await import('./reconcile');
+    const facts = {
+      watermain: [] as WatermainFact[],
+      watermainSpecials: [{ specialName: '300 TEE', quantity: 1 }],
+      watermainValves: [{ valveSize: '300 mm', quantity: 1 }],
+    };
+    expect(gateWatermainSpecials(facts, {}).dropped).toEqual([]);
+    expect(gateWatermainSpecials({ ...facts, watermain: [wm(200)] }, { DISABLE_WM_SPECIALS_GATE: '1' }).dropped).toEqual([]);
+  });
+});

@@ -42,7 +42,7 @@ import { verifyStructureProvenance } from './provenance';
 import { assembleTextTakeoff } from './text-takeoff';
 import {
   wmGeometryNeeded, applyWmGeometry, deriveWmLengths, planTiles,
-  buildWmGeometryPrompt, parseWmGeometryResponse, WM_GEOMETRY_ID,
+  buildWmGeometryPrompt, parseWmGeometryResponse, calibrationReport, WM_GEOMETRY_ID,
 } from './wm-geometry';
 import { extractVectorTakeoff, type VectorVerifier } from './vector-takeoff';
 import { callWithRetryBudget, retryBudgetConfigFromEnv } from './execution-budget';
@@ -2426,6 +2426,11 @@ async function extractFromPDFInner(
           const { references, routes } = parseWmGeometryResponse(tryParseJSONWithRepair(text), plan);
           const measurements = deriveWmLengths(routes, references);
           const outcome = applyWmGeometry(factsIn, measurements, 'B-tile-grounding');
+          if (outcome.fired === 0) {
+            const report = calibrationReport(references);
+            outcome.facts.warnings = [...(outcome.facts.warnings ?? []),
+              `S12 WM geometry: derived length withheld (references=${report.usable}, calibration spread=${report.spread == null ? 'n/a' : (report.spread * 100).toFixed(1) + '%'}, routes=${routes.length}) — watermain length left blank for manual scaling.`];
+          }
           console.log(`      [extraction.ts] S12 WM geometry p${page}: ${references.length} reference(s), ${routes.length} route(s), ${measurements.length} measurement(s), fired=${outcome.fired}.`);
           return outcome.facts;
         } catch (e) {

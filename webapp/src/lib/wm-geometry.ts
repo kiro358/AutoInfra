@@ -75,20 +75,43 @@ export function polylineLength(points: GeoPoint[]): number {
  * Per-sheet scale calibration from length-labelled reference runs.
  * Returns null (withhold) with <2 usable references or spread >15%.
  */
+export function calibrationReport(references: ReferenceRun[]): { usable: number; spread: number | null } {
+  const usable = references.filter(
+    (r) => r.statedLengthM > 0 && r.points.length >= 2 && polylineLength(r.points) > 0,
+  );
+  if (usable.length < 2) return { usable: usable.length, spread: null };
+  const scales = usable.map((r) => polylineLength(r.points) / r.statedLengthM).sort((a, b) => a - b);
+  const mid = Math.floor(scales.length / 2);
+  const median = scales.length % 2 ? scales[mid] : (scales[mid - 1] + scales[mid]) / 2;
+  return { usable: usable.length, spread: median > 0 ? (scales[scales.length - 1] - scales[0]) / median : null };
+}
+
 export function calibrate(references: ReferenceRun[]): Calibration | null {
   const usable = references.filter(
     (r) => r.statedLengthM > 0 && r.points.length >= 2 && polylineLength(r.points) > 0,
   );
   if (usable.length < 2) return null;
-  const scales = usable
-    .map((r) => polylineLength(r.points) / r.statedLengthM)
-    .sort((a, b) => a - b);
-  const mid = Math.floor(scales.length / 2);
-  const median = scales.length % 2 ? scales[mid] : (scales[mid - 1] + scales[mid]) / 2;
-  if (!(median > 0)) return null;
-  const spread = (scales[scales.length - 1] - scales[0]) / median;
-  if (spread > WM_CALIB_FLAG_SPREAD) return null;
-  return { unitsPerMetre: median, spread, references: usable.map((r) => r.label) };
+  const withScale = usable.map((r) => ({ r, scale: polylineLength(r.points) / r.statedLengthM }));
+  const evaluate = (set: typeof withScale) => {
+    const scales = set.map((x) => x.scale).sort((a, b) => a - b);
+    const mid = Math.floor(scales.length / 2);
+    const median = scales.length % 2 ? scales[mid] : (scales[mid - 1] + scales[mid]) / 2;
+    const spread = median > 0 ? (scales[scales.length - 1] - scales[0]) / median : Infinity;
+    return { median, spread };
+  };
+  let set = withScale;
+  let { median, spread } = evaluate(set);
+  // One outlier reference (mis-grounded endpoint) must not veto the sheet:
+  // with >=3 references, drop the scale farthest from the median once and
+  // re-gate. Provenance lists only the references actually used.
+  if (spread > WM_CALIB_FLAG_SPREAD && set.length >= 3) {
+    const worst = [...set].sort((a, b) => Math.abs(b.scale - median) - Math.abs(a.scale - median))[0];
+    const reduced = set.filter((x) => x !== worst);
+    const retry = evaluate(reduced);
+    if (retry.spread <= WM_CALIB_FLAG_SPREAD) { set = reduced; median = retry.median; spread = retry.spread; }
+  }
+  if (!(median > 0) || spread > WM_CALIB_FLAG_SPREAD) return null;
+  return { unitsPerMetre: median, spread, references: set.map((x) => x.r.label) };
 }
 
 /** Derive WM lengths from traced routes under a sheet calibration. */

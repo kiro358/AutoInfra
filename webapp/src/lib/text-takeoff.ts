@@ -19,6 +19,7 @@ import { withConfidence } from './confidence';
 import { appendPhysicsWarnings } from './physics-checks';
 import { normalizeLabel } from './compare-facts';
 import { detectTables, tableToSewers } from './schedule-table';
+import { deriveWmLengths, applyWmGeometry, WM_GEOMETRY_ID, type ReferenceRun, type WmRoute, type GeoPoint } from './wm-geometry';
 import { TakeoffFacts, StructureFact, SewerFact, WatermainFact, CatchbasinGroupFact, FactSource, SpecialistFiring, WithheldItem } from './types';
 
 interface Line { text: string; x: number; y: number; }
@@ -160,11 +161,16 @@ export function assembleTextTakeoff(
   const watermain: WatermainFact[] = [];
   const wmSpecials = new Map<string, number>();
   const wmValves = new Map<string, number>();
+  // S12 Route A collectors: positioned anchors + schedule references per page.
+  const s12Measurements: ReturnType<typeof deriveWmLengths> = [];
 
   for (const page of pages) {
     // Schedule tables first: an endpoint-labelled schedule row is strictly better
     // evidence than the same pipe's dimension callout, and reconcile.ts prefers it.
-    for (const table of detectTables(page)) sewers.push(...tableToSewers(table, page.page));
+    const scheduleSewers: SewerFact[] = [];
+    for (const table of detectTables(page)) scheduleSewers.push(...tableToSewers(table, page.page));
+    sewers.push(...scheduleSewers);
+    const wmAnchors = new Map<number, GeoPoint[]>();
 
     const lines = mergeLines(page.items, colFragEnabled, () => { colFragJoins++; });
     // S11 chamber/OGS census over the page's merged lines (PR70).
@@ -266,6 +272,11 @@ export function assembleTextTakeoff(
         // so the fact says null (unstated) and the estimator defaults are
         // applied — and recorded as withheld — at pricing (costing-rules.ts).
         const sizeAndType = `${wm.diameterMm}mm${wm.material ? ` ${wm.material}` : ''}`;
+        if (wm.lengthM == null) {
+          const pts = wmAnchors.get(wm.diameterMm) ?? [];
+          pts.push({ x: line.x, y: line.y });
+          wmAnchors.set(wm.diameterMm, pts);
+        }
         watermain.push({
           sizeAndType,
           length: wm.lengthM ?? 0,
@@ -323,6 +334,41 @@ export function assembleTextTakeoff(
         if (s.parsed.kind === 'CHAMBER') warnings.push(chamberWarning(s.parsed.label, []));
       }
     }
+
+    // S12 Route A: calibrate from schedule runs whose endpoint structure
+    // anchors are both on this sheet; trace blank-length WM through its
+    // callout anchors (nearest-neighbour order). Fail-closed in the core:
+    // <2 references or spread >15% derives nothing.
+    if (!isSpecialistDisabled(WM_GEOMETRY_ID) && wmAnchors.size > 0) {
+      const anchorByLabel = new Map<string, GeoPoint>();
+      for (const ls of liveStructures) {
+        const key = normalizeLabel(ls.parsed.label);
+        if (!anchorByLabel.has(key)) anchorByLabel.set(key, { x: ls.x, y: ls.y });
+      }
+      const references: ReferenceRun[] = [];
+      for (const sw of scheduleSewers) {
+        if (!(sw.length && sw.length > 0)) continue;
+        const parts = sw.runLabel.split('-').map((p) => normalizeLabel(p.trim()));
+        if (parts.length !== 2) continue;
+        const a = anchorByLabel.get(parts[0]);
+        const b = anchorByLabel.get(parts[1]);
+        if (a && b) references.push({ label: `${sw.runLabel} ${sw.length}m`, statedLengthM: sw.length, points: [a, b] });
+      }
+      const routes: WmRoute[] = [];
+      for (const [diameterMm, pts] of wmAnchors) {
+        if (pts.length < 2) continue;
+        const remaining = [...pts];
+        const ordered: GeoPoint[] = [remaining.shift()!];
+        while (remaining.length > 0) {
+          const last = ordered[ordered.length - 1];
+          let bi = 0, bd = Infinity;
+          remaining.forEach((p, i) => { const d = dist(last, p); if (d < bd) { bd = d; bi = i; } });
+          ordered.push(remaining.splice(bi, 1)[0]);
+        }
+        routes.push({ diameterMm, points: ordered });
+      }
+      s12Measurements.push(...deriveWmLengths(routes, references));
+    }
   }
 
   const catchbasins: CatchbasinGroupFact[] = Array.from(catchbasinLabels.entries()).map(([type, labels]) => ({
@@ -356,5 +402,9 @@ export function assembleTextTakeoff(
     ? { facts: reconciled, firing: null }
     : applyChamberOgs(reconciled, chamberCandidates, chamberSuspects);
   if (statsOut && s11.firing) statsOut.specialists[CHAMBER_OGS_ID] = s11.firing;
-  return appendPhysicsWarnings(withConfidence(s11.facts));
+  const s12 = applyWmGeometry(s11.facts, s12Measurements, 'A-text-anchors');
+  if (statsOut && s12.fired > 0) {
+    statsOut.specialists[WM_GEOMETRY_ID] = { fired: s12.fired, detail: s12.detail };
+  }
+  return appendPhysicsWarnings(withConfidence(s12.facts));
 }

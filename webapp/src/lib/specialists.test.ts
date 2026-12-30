@@ -63,6 +63,7 @@ describe('specialist registry (PR47 Phase 1)', () => {
       'S4-col-frag',
       'dense-raster-tiling',
       'S11-chamber-ogs',
+      'S12-wm-geometry',
     ]);
   });
 

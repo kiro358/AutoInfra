@@ -27,6 +27,11 @@ describe('S11 detector — forming forms', () => {
       .toMatchObject({ label: 'JF 4-2-1', shape: 'A', structureType: 'OGS' });
     expect(cand('PROPOSED JELLYFISH JF4-1-1 UNIT c/w OFFLINE')).toMatchObject({ label: 'JF 4-1-1' });
   });
+  it('Jellyfish size form inside a host block (Keele live read)', () => {
+    expect(cand('JF4 (JELLYFISH FILTER, INLET MANHOLE)'))
+      .toMatchObject({ label: 'JF4', shape: 'A', structureType: 'OGS' });
+    expect(cand('JF1000')).toBeNull();
+  });
   it('OGS EF component, numbered gallery, numbered valve chamber, BFP', () => {
     expect(cand('OGS EF04')).toMatchObject({ label: 'EF 04', shape: 'A' });
     expect(cand('INFILTRATION GALLERY # 1')).toMatchObject({ label: 'INFILTRATION GALLERY 1', shape: 'B' });

@@ -122,6 +122,16 @@ export function detectChamberLine(
     const model = `JF ${m[1]}`;
     return { candidate: { ...base, label: model, model, shape: 'A', structureType: 'OGS', signals: ['brand-jellyfish'] } };
   }
+  // Jellyfish size form inside a host block: "JF4 (JELLYFISH FILTER,
+  // INLET MANHOLE)" (Keele live read). The hyphenated cartridge id was
+  // not transcribed; form the unit under its stated JF size designation
+  // rather than inventing the -1-1 suffix.
+  m = /\bJF\s*-?\s*(\d+)\b[^\n]*\bJELLYFISH\b/i.exec(raw)
+    ?? /\bJELLYFISH\b[^\n]*\bJF\s*-?\s*(\d+)\b/i.exec(raw);
+  if (m) {
+    const model = `JF${m[1]}`;
+    return { candidate: { ...base, label: model, model, shape: 'A', structureType: 'OGS', signals: ['jellyfish-size-form'] } };
+  }
   // OGS end-of-flow component named as its own label: "OGS EF04".
   m = /^\s*(?:PROP(?:OSED)?\.?\s+)?OGS\s*\d*\s*[- ]\s*EF\s*-?\s*(\d+)\s*$/i.exec(raw);
   if (m) {

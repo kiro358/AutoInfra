@@ -38,6 +38,10 @@
  * routing-mechanism mould of dual-read / image-only-locator: a located
  * image-only office-paper page (print-to-PDF class) renders at a
  * boosted DPI so its tiles carry full-size content density.
+ *
+ * PR70 added S11-chamber-ogs (Stage 1 forming): labelled chamber/OGS
+ * systems become blank-price structure rows with an explicit supplier-
+ * price question (pr67 census: 11/26 projects, median ~21% of SALE$).
  */
 
 export type SpecialistId =
@@ -49,7 +53,8 @@ export type SpecialistId =
   | 'dual-read-trigger'
   | 'S2-wm-table-miner'
   | 'S4-col-frag'
-  | 'dense-raster-tiling';
+  | 'dense-raster-tiling'
+  | 'S11-chamber-ogs';
 
 export interface SpecialistEntry {
   id: SpecialistId;
@@ -219,6 +224,23 @@ export const SPECIALIST_REGISTRY: SpecialistEntry[] = [
       'PR66 census: zero of 135 golden pages satisfy the conjunction. Firings are recorded ' +
       'per page (denseRasterDpi in PageDiagnostics) and in the AUDIT sheet.',
     killSwitchEnv: 'DISABLE_DENSE_RASTER_TILING',
+    killSwitchKind: 'disable-when-set',
+  },
+  {
+    id: 'S11-chamber-ogs',
+    name: 'Chamber/OGS forming (Stage 1: formed, blank price, question)',
+    families: ['chamber-ogs'],
+    origin: 'PR 70 — pr67 census + design; Keele CULTEC/JF second sighting after 073 Shoppers',
+    detector:
+      'Per transcript block / text line: a chamber-family signal (brand CULTEC/JELLYFISH/' +
+      'STORMCEPTOR, model code incl. XLHD product form and brand+JF block form, or system ' +
+      'noun GALLERY/TANK/CHAMBER/BFP) AND callout shape (short, label-anchored or block-' +
+      'headed; numbered gallery/tank/valve-chamber, or whole-line tank with stated area/' +
+      'volume) AND not existing, not by-other, not spec prose (SHALL/SEE DETAIL/ASTM/AWWA/' +
+      'PER T-). Suspect tier (MC/SC codes per PR25, unnumbered generic systems, prose ' +
+      'mentions) records diagnostics and forms nothing. Budget <= 8 chamber facts/job. ' +
+      'Stage 1 pricing: blank + withheld supplier-price question, never an invented price.',
+    killSwitchEnv: 'DISABLE_CHAMBER_OGS',
     killSwitchKind: 'disable-when-set',
   },
 ];

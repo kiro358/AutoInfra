@@ -140,6 +140,16 @@ function addAuditSheet(
         `Dense-raster tiling: ${densePages.map((p) => `p${p.page} @${p.denseRasterDpi} DPI (${p.tilesPlanned ?? '—'} tiles)`).join(', ')}` +
         ` — image-only office-paper page(s) (print-to-PDF class) rendered at full-size content density.`;
     }
+    // S11 chamber/OGS (PR70 Stage 1): formed systems are blank-price
+    // rows with a supplier-price question below — name the count here
+    // so a chamber-heavy job never reads as fully priced.
+    const s11 = diag.specialists?.['S11-chamber-ogs'];
+    if (s11 && (s11.fired > 0 || (s11.detail?.suspect ?? 0) > 0)) {
+      ws.getCell(`A${row++}`).value =
+        `Chamber/OGS (S11): ${s11.detail?.formed ?? 0} formed, ${s11.detail?.enriched ?? 0} enriched, ` +
+        `${s11.detail?.suspect ?? 0} suspect mention(s) recorded only — formed rows carry no price; ` +
+        `enter supplier prices (see withheld questions).`;
+    }
     const fmtCounts = (c: { structures: number; sewers: number; watermain: number; catchbasins: number }) =>
       `${c.structures} structures / ${c.sewers} sewer runs / ${c.watermain} watermain / ${c.catchbasins} catchbasin groups`;
     const srcNote = diag.assembly.sources.map((s) => `${s.path}: ${fmtCounts(s.counts)}`).join('; ');
@@ -404,7 +414,7 @@ function fillManholes(
     if (hasPair) {
       setCellValue(sheet, `C${row}`, top!);
       setCellValue(sheet, `D${row}`, low!);
-    } else if (mh.structureType !== 'CHAMBER') {
+    } else if (mh.structureType !== 'CHAMBER' && mh.structureType !== 'OGS') {
       extraction.warnings.push(`${mh.description}: top elevation and low invert not both read — depth left blank, price it by hand.`);
     }
     // No depth means no precast price, and a diameter alone breaks it: LONG's lookup row for
@@ -412,7 +422,7 @@ function fillManholes(
     const hasDepth = hasPair || (mh.depth != null && mh.depth > 0);
     setCellValue(sheet, `E${row}`, mh.highInvert || undefined);
     setCellValue(sheet, `F${row}`, mh.pipeOutDiameter || undefined);
-    if (mh.structureType !== 'CHAMBER') setCellValue(sheet, `G${row}`, mh.structureType ?? undefined);
+    if (mh.structureType !== 'CHAMBER' && mh.structureType !== 'OGS') setCellValue(sheet, `G${row}`, mh.structureType ?? undefined);
     if (mh.addMaterials) setCellValue(sheet, `H${row}`, mh.addMaterials);
     if (mh.addLE) setCellValue(sheet, `I${row}`, mh.addLE);
     if (mh.depth != null) forceSetCellValue(sheet, `J${row}`, mh.depth);

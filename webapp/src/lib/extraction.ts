@@ -1050,6 +1050,19 @@ export async function assembleHybridTakeoff(
       };
     }
   }
+  // PR70: S11 fires on both assembly paths — sum the records.
+  {
+    const a = textStats.specialists['S11-chamber-ogs'];
+    const b = transcriptFacts ? transcriptStats.specialists['S11-chamber-ogs'] : undefined;
+    if (a || b) {
+      const detail: Record<string, number> = {};
+      for (const f of [a, b]) {
+        if (!f?.detail) continue;
+        for (const [k, v] of Object.entries(f.detail)) detail[k] = (detail[k] ?? 0) + v;
+      }
+      specialistFirings['S11-chamber-ogs'] = { fired: (a?.fired ?? 0) + (b?.fired ?? 0), detail };
+    }
+  }
   if (wmMined.tables.length > 0 || wmHookCalls > 0) {
     const firing = wmTableFiring(
       wmMined,

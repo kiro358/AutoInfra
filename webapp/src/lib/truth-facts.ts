@@ -33,7 +33,7 @@ const num = (v: string | number | null): number | null => {
 
 // Rows the estimator lists in the structures column that are NOT physical structures
 // (site line items, dividers, fees, special systems). Excluded from structure scoring.
-const STRUCTURE_JUNK = /GRAN\s*\*|^SANITARY$|X-?ING|REMOVAL|SAW\s*CUT|ROAD\s*RESTOR|CONSULTING|RELOCATE|BIO-?SWALE|\bADS?\b|\bMOB\b|ASP[H]?[A]?LT|STM\s*TANK|GREENSTORM|LAYOUT|AS\s*BUILT|VIDEO|DEWATER|SWALE|LABOU?R/i;
+const STRUCTURE_JUNK = /GRAN\s*\*|^SANITARY$|X-?ING|REMOVAL|SAW\s*CUT|ROAD\s*RESTOR|CONSULTING|RELOCATE|BIO-?SWALE|\bADS?\b|\bMOB\b|ASP[H]?[A]?LT|GREENSTORM|LAYOUT|AS\s*BUILT|VIDEO|DEWATER|SWALE|LABOU?R/i;
 
 const isMHSheet = (n: string) => /manhole|structure|\bmh\b/i.test(n) && !/sewer|watermain|summary/i.test(n);
 const isSWSheet = (n: string) => /sewer/i.test(n) && !/summary/i.test(n);
@@ -99,7 +99,10 @@ export async function readTruthFacts(xlsxPath: string, projectName: string): Pro
         // labels with all-null physicals that the scorer silently dropped.
         const looksLikeStructure =
           !/F\s*&\s*C/i.test(label) &&
-          (/\b(D?CBMH|DI?CB|MH|CB|HS|OS|CHAMBER)\b/i.test(label) ||
+          // PR70 scorer audit: chamber/OGS rows (JF/OGS/EF/TANK/GALLERY/
+          // CULTEC/STC/BFP) with blank physicals were invisible to the ruler
+          // (Shape-B lump rows, Keele CULTEC) — count them as structures.
+          (/\b(D?CBMH|DI?CB|MH|CB|HS|OS|CHAMBER|JF|OGS|EF|TANK|GALLERY|CULTEC|STC|BFP)\b/i.test(label) ||
             /(?:^|[\s\-/,(])(D?CBMH|DI?CB|STMH|SANMH|MH|CB|EF)[A-Z]*\s*-?\s*\d/i.test(label));
         if (hasPhysical || looksLikeStructure) structures.push(s);
       }

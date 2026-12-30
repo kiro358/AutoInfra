@@ -271,7 +271,8 @@ describe('assembleTranscriptTakeoff — 460 Bayly St E blocks', () => {
     expect(facts.structures.some((s) => s.description === 'MH 3')).toBe(false);
   });
   it('lists a chamber system and warns that it needs manual pricing', () => {
-    expect(by('902 HD')).toMatchObject({ structureType: 'CHAMBER' });
+    // PR70 S11 renames the parser label to the verbatim designation.
+    expect(by('CULTEC 902HD')).toMatchObject({ structureType: 'CHAMBER', chamberShape: 'B', bedAreaM2: 3200 });
     expect(facts.warnings.some((w) => w.includes('902 HD') && w.includes('3200'))).toBe(true);
   });
 });

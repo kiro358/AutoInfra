@@ -312,6 +312,8 @@ const OGS_FAMILIES: [RegExp, string][] = [
 // interchangeable with a valve or water-meter chamber.
 const TANK_FAMILIES: [RegExp, string][] = [
   [/\b(?:INFILTRATION|INF)[.\s-]*TANKS?\b/, 'INF'],
+  // PR70: "INF.GALLERY 1" (truth) = "INFILTRATION GALLERY 1" (drawing).
+  [/\b(?:INFILTRATION|INF)[.\s-]*GALLER(?:Y|IES)\b/, 'INF-GALLERY'],
 ];
 
 // "CHAMBER" and "VAULT" are the same enclosure spoken two ways — the estimator writes

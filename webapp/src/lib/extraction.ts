@@ -40,6 +40,10 @@ import { withConfidence } from './confidence';
 import { extractPageText, isTextyPage, hasAnnotationForm, countElevationItems, countCalloutKeywordHits, PageText } from './pdf-text';
 import { verifyStructureProvenance } from './provenance';
 import { assembleTextTakeoff } from './text-takeoff';
+import {
+  wmGeometryNeeded, applyWmGeometry, deriveWmLengths, planTiles,
+  buildWmGeometryPrompt, parseWmGeometryResponse, WM_GEOMETRY_ID,
+} from './wm-geometry';
 import { extractVectorTakeoff, type VectorVerifier } from './vector-takeoff';
 import { callWithRetryBudget, retryBudgetConfigFromEnv } from './execution-budget';
 import type { VerificationAnswer } from './vector-verifier';
@@ -2337,6 +2341,99 @@ async function extractFromPDFInner(
         }
       };
 
+
+      // PR77 — S12 Route B: ONE dedicated per-tile coordinate-grounding pass
+      // over the servicing page tiles when a WM length is blank (raster
+      // sheets; whole-sheet grounding proven bad, pr76). Calibration gates
+      // in wm-geometry decide what may price; any failure degrades to
+      // today's blank+flag behaviour and never blocks the job.
+      const runWmGeometryPass = async (
+        factsIn: TakeoffFacts,
+        candidatePages: number[],
+      ): Promise<TakeoffFacts> => {
+        if (!wmGeometryNeeded(factsIn) || candidatePages.length === 0) return factsIn;
+        try {
+          // Servicing page = candidate with the most sewer/WM transcript
+          // evidence; tile->page via planned counts, fallback first page.
+          let page = candidatePages[0];
+          const transcript = factsIn.transcript ?? [];
+          if (transcript.length > 0 && tileAcc.plannedPages.length > 0) {
+            const score = new Map<number, number>();
+            let offset = 0;
+            const ranges: { page: number; from: number; to: number }[] = [];
+            for (const pp of tileAcc.plannedPages) {
+              ranges.push({ page: pp.page, from: offset + 1, to: offset + pp.planned });
+              offset += pp.planned;
+            }
+            for (const t of transcript) {
+              const range = ranges.find((r) => t.tile >= r.from && t.tile <= r.to);
+              if (!range || !candidatePages.includes(range.page)) continue;
+              const hits = t.blocks.flat().filter((l) => /WATERMAIN|FIRE LINE|\bWM\b|mmØ|mmø/i.test(l)).length;
+              score.set(range.page, (score.get(range.page) ?? 0) + hits);
+            }
+            const best = [...score.entries()].sort((a, b) => b[1] - a[1])[0];
+            if (best && best[1] > 0) page = best[0];
+          }
+          const dims = pageDimsPt(page);
+          if (!dims) return factsIn;
+          const dpiByPage = await resolveTileDpi([page]);
+          const dpi = dpiByPage.get(page) ?? TILE_DPI;
+          const tiles = await renderTilesFlat(pdfBuffer, [page], {
+            dpi: TILE_DPI, tilePx: TILE_PX, overlapPx: TILE_OVERLAP,
+            maxTilesPerPage: MAX_TILES_PER_PAGE, maxTilesTotal: MAX_TILES_PER_PAGE,
+            dpiByPage: dpiByPage.size > 0 ? dpiByPage : undefined,
+          });
+          if (tiles.length === 0) return factsIn;
+          const parts = await uploadTiles(tiles);
+          cost.tiles += parts.length;
+          const plan = planTiles(dims.width, dims.height, dpi, TILE_PX, TILE_OVERLAP);
+          const prompt = buildWmGeometryPrompt(projectName, page, parts.length, plan.cols, plan.rows);
+          const configured = ROLE_MODELS.transcription;
+          const runCall = async (model: string): Promise<string> =>
+            getCachedOrCallLLM(`${sourceHash}_wmgeometry_p${page}::${model}`, prompt, 'transcribe', async () =>
+              await callWithRetry(async () => {
+                const stream = await aiTranscription.models.generateContentStream({
+                  model,
+                  contents: [{ role: 'user', parts: [{ text: prompt }, ...parts] }],
+                  config: {
+                    temperature: Number(process.env.EXTRACTION_TEMPERATURE || '0'),
+                    responseMimeType: 'application/json',
+                    maxOutputTokens: MAX_OUTPUT_TOKENS,
+                    thinkingConfig: model === configured
+                      ? ROLE_THINKING.transcription
+                      : roleThinkingConfig('transcription', model, THINKING_BUDGET),
+                  },
+                });
+                let acc = '', usage: any = null;
+                for await (const chunk of stream) {
+                  acc += chunk.text || '';
+                  if (chunk.usageMetadata) usage = chunk.usageMetadata;
+                }
+                addUsage(cost, usage, model);
+                return acc;
+              }));
+          let text: string;
+          try {
+            text = await runCall(effectiveModelFor(modelFallback, 'transcription', configured));
+          } catch (e) {
+            const fb = tripModelFallback(modelFallback, 'transcription', configured, e);
+            if (!fb) { recordCallFailure(`S12 WM geometry pass p${page}`, e); return factsIn; }
+            try { text = await runCall(fb); } catch (e2) {
+              recordCallFailure(`S12 WM geometry pass p${page}`, e2);
+              return factsIn;
+            }
+          }
+          const { references, routes } = parseWmGeometryResponse(tryParseJSONWithRepair(text), plan);
+          const measurements = deriveWmLengths(routes, references);
+          const outcome = applyWmGeometry(factsIn, measurements, 'B-tile-grounding');
+          console.log(`      [extraction.ts] S12 WM geometry p${page}: ${references.length} reference(s), ${routes.length} route(s), ${measurements.length} measurement(s), fired=${outcome.fired}.`);
+          return outcome.facts;
+        } catch (e) {
+          recordCallFailure('S12 WM geometry pass', e);
+          return factsIn;
+        }
+      };
+
       // EXTRACTION_MODE=hybrid (default): text-layer pages are read exactly ($0 LLM cost);
       // only non-texty pages go through the transcribe path. Text layer wins on conflicts.
       if (mode === 'hybrid') {
@@ -2379,6 +2476,11 @@ async function extractFromPDFInner(
           });
           facts = reconcileTakeoff(facts);
         }
+
+        // S12 Route B geometry pass (raster pages only; text pages already
+        // had Route A inside assembleTextTakeoff).
+        if (transcript.length > 0) facts.transcript = transcript;
+        facts = await runWmGeometryPass(facts, hybrid.rasterPageNums);
 
         // Partial-miss surfacing on the MERGED facts (warnings only): a run
         // endpoint is only "dangling" once both paths' structures are in, so

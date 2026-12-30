@@ -8,7 +8,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { extractFromPDF } from '@/lib/extraction';
 import { priceTakeoff } from '@/lib/costing-rules';
-import { populateTemplate } from '@/lib/spreadsheet';
+import { populateTemplate, type PopulateReport } from '@/lib/spreadsheet';
+import {
+  buildDebugBundle,
+  classifyFailure,
+  errorFields,
+  isDebugBundleDisabled,
+  logEvent,
+  noteStage,
+  specialistKillSwitchState,
+  withJobDebug,
+} from '@/lib/observability';
 import { generateQuote } from '@/lib/quote-generator';
 import { jobStore, JobCapacityError } from '@/lib/jobs';
 import {
@@ -45,30 +55,94 @@ export async function POST(request: NextRequest) {
       formData.get('projectName') || file.name.replace(/\.pdf$/i, '')
     );
 
-    const jobId = jobStore.start(file.name || 'upload.pdf', async (setStage, id) => {
-      // Stage 1: physical facts only (no pricing)
-      const facts = await extractFromPDF(pdfBuffer, projectName, undefined, { mode });
+    const jobId = jobStore.start(file.name || 'upload.pdf', (setStage, id) =>
+      withJobDebug(id, file.name || 'upload.pdf', async (ctx) => {
+        logEvent('INFO', 'job.started', {
+          mode: mode ?? 'default',
+          pdfBytes: pdfBuffer.length,
+          specialists: specialistKillSwitchState(),
+          debugBundle: !isDebugBundleDisabled(),
+        });
+        try {
+          // Stage 1: physical facts only (no pricing)
+          noteStage('extracting');
+          const facts = await extractFromPDF(pdfBuffer, projectName, undefined, { mode });
+          logEvent('INFO', 'extraction.done', {
+            structures: facts.structures.length,
+            sewers: facts.sewers.length,
+            watermain: facts.watermain.length,
+            warnings: facts.warnings.length,
+            cost: facts.cost ?? null,
+            diagnostics: facts.diagnostics
+              ? {
+                  mode: facts.diagnostics.mode,
+                  durationMs: facts.diagnostics.durationMs,
+                  finalPages: facts.diagnostics.locator.finalPages,
+                  tiles: facts.diagnostics.tiles,
+                  specialists: facts.diagnostics.specialists ?? null,
+                  modelFallback: facts.diagnostics.modelFallback ?? null,
+                }
+              : null,
+          });
 
-      // Stage 2: deterministic costing rules -> priced takeoff
-      setStage('pricing');
-      const extraction = priceTakeoff(facts);
+          // Stage 2: deterministic costing rules -> priced takeoff
+          setStage('pricing');
+          noteStage('pricing');
+          const extraction = priceTakeoff(facts);
+          logEvent('INFO', 'pricing.done', {
+            manholes: extraction.manholes.length,
+            sewers: extraction.sewers.length,
+            withheld: extraction.withheld?.length ?? 0,
+            warnings: extraction.warnings.length,
+          });
 
-      // Stage 3: workbook + quote
-      setStage('documents');
-      const xlsxBuffer = await populateTemplate(extraction, params);
-      const quoteBuffer = await generateQuote(extraction, params);
+          // Stage 3: workbook + quote
+          setStage('documents');
+          noteStage('documents');
+          const report: PopulateReport = { summaryCells: {}, summaryErrors: [] };
+          const xlsxBuffer = await populateTemplate(extraction, params, report);
+          const quoteBuffer = await generateQuote(extraction, params);
+          noteStage('done');
+          logEvent('INFO', 'documents.done', {
+            summaryCells: report.summaryCells,
+            summaryErrors: report.summaryErrors,
+          });
 
-      const response: ProcessResponse = {
-        projectId: id,
-        extraction,
-        xlsxBase64: xlsxBuffer.toString('base64'),
-        quoteBase64: quoteBuffer.toString('base64'),
-        status: 'completed',
-        cost: facts.cost,
-        processedAt: new Date().toISOString(),
-      };
-      return response;
-    });
+          const response: ProcessResponse = {
+            projectId: id,
+            extraction,
+            xlsxBase64: xlsxBuffer.toString('base64'),
+            quoteBase64: quoteBuffer.toString('base64'),
+            status: 'completed',
+            cost: facts.cost,
+            processedAt: new Date().toISOString(),
+            ...(isDebugBundleDisabled()
+              ? {}
+              : {
+                  debugBundle: buildDebugBundle({
+                    ctx,
+                    status: 'completed',
+                    facts,
+                    extraction,
+                    workbookSummaryCells: report.summaryCells,
+                    workbookSummaryErrors: report.summaryErrors,
+                  }),
+                }),
+          };
+          return response;
+        } catch (err) {
+          ctx.failure = {
+            kind: classifyFailure(err),
+            message: err instanceof Error ? err.message : String(err),
+          };
+          logEvent('ERROR', 'job.work_failed', {
+            failureKind: ctx.failure.kind,
+            ...errorFields(err),
+          });
+          throw err;
+        }
+      })
+    );
 
     return NextResponse.json({ jobId }, { status: 202 });
   } catch (error) {

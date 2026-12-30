@@ -17,9 +17,16 @@ if (!fs.existsSync(TEMPLATES_DIR)) {
   }
 }
 
+export interface PopulateReport {
+  /** Cached numeric cells on SUMMARY OF ESTIMATE after server-side recalc. */
+  summaryCells: Record<string, number>;
+  summaryErrors: string[];
+}
+
 export async function populateTemplate(
   extraction: ExtractionResult,
-  params: GlobalParams = DEFAULT_PARAMS as unknown as GlobalParams
+  params: GlobalParams = DEFAULT_PARAMS as unknown as GlobalParams,
+  report?: PopulateReport
 ): Promise<Buffer> {
   const layout = TEMPLATE_LAYOUT[extraction.templateType === 'LONG' ? 'LONG' : 'SHORT'];
   const templatePath = path.join(TEMPLATES_DIR, layout.file);
@@ -85,6 +92,21 @@ export async function populateTemplate(
       `Pricing check: summary total evaluates to an Excel error (${summaryErrors.join(', ')}) — ` +
       'the headline total is NOT reliable until the error rows are fixed.',
     );
+  }
+
+  if (report) {
+    report.summaryErrors = summaryErrors;
+    report.summaryCells = {};
+    const summarySheet = workbook.getWorksheet('SUMMARY OF ESTIMATE');
+    summarySheet?.eachRow((row) => {
+      row.eachCell((cell) => {
+        const v = cell.value as { result?: unknown } | number | null;
+        const n = typeof v === 'number' ? v : v && typeof v === 'object' ? v.result : undefined;
+        if (typeof n === 'number' && Number.isFinite(n)) {
+          report.summaryCells[cell.address] = n;
+        }
+      });
+    });
   }
 
   // Write to buffer

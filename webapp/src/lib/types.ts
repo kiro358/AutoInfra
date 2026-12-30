@@ -44,6 +44,9 @@ export interface SewerRun {
   pipeDiameter: number | null;
   typeClass: number | null;
   slope: number | null;
+  /** V/|| open-cut/backfill factor written to SEWERS col F (SME default 1.1
+   *  native backfill, PR72). Distinct from pipe slope, which has no column. */
+  ocSc?: number;
   depth: number | null;
   addMaterials: number;
   addLE: number;
@@ -626,6 +629,7 @@ export interface GlobalParams {
     dualTrSep: number;
     trenchClear: number;
     concPipePct: number;
+    cpFactor?: number;
     provTax: number;
     fedTax: number;
   };

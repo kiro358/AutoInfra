@@ -10,7 +10,7 @@
  * mirrors rather than re-deriving.
  */
 import {
-  parseRunCallout, parseStructureLabel, parseElevation, parseWatermainCallout,
+  parseRunCallout, parseStructureLabel, parseElevation, parseWatermainCallout, parseWatermainSpecial,
   parseScheduleRunRow, parseComponentStructures,
   structureDescription, chamberWarning, HASH_STRUCTURE_HEADER_RE,
   isDanglingRunHead, isRunContinuation, isLengthOnlyRunHead, parseColFragJoin,
@@ -46,6 +46,8 @@ interface Sink {
   demotedStructures: string[];
   sewers: SewerFact[];
   watermain: WatermainFact[];
+  wmSpecials: Map<string, number>;
+  wmValves: Map<string, number>;
   /** Values the transcripts never stated (see WithheldItem in types.ts). */
   withheld: WithheldItem[];
   /**
@@ -666,9 +668,20 @@ function processLines(lines: string[], out: Sink, warnings: string[], tile: numb
     const run = parseRunCallout(line);
     if (run) {
       matched = true;
-      if (!run.existing) {
+      // PR72 SME property-line scope: "BY CITY OF …" runs are municipal
+      // scope — excluded, never silently (AUDIT question + warning).
+      const cityScope = run.cityScope || lines.some((l) => /\bBY\s+(?:THE\s+)?CITY\s+OF\b/i.test(l));
+      if (cityScope && !run.existing) {
+        const label = `${run.length}m-${run.diameterMm}mm${run.system === 'SAN' ? ' SAN' : run.system === 'STORM' ? ' STM' : ''}`;
+        out.withheld.push({
+          entity: label, field: 'scope', kind: 'withheld',
+          question: `Run "${line}" is marked BY CITY — municipal scope outside the property line (SME), excluded from this takeoff. Confirm the property-line segment (…-PL) length if part of it is ours.`,
+          defaultApplied: null,
+        });
+        warnings.push(`Scope: city-scope run excluded (property-line rule): "${line}"`);
+      } else if (!run.existing) {
         out.sewers.push({
-          runLabel: `${run.length}m-${run.diameterMm}mm${run.system === 'SAN' ? ' SAN' : run.system === 'STORM' ? ' STM' : ''}`,
+          runLabel: `${run.length}m-${run.diameterMm}mm${run.system === 'SAN' ? ' SAN' : run.system === 'STORM' ? ' STM' : ''}${run.insulated ? ' /INS.' : ''}`,
           isLineItem: false,
           length: run.length,
           pipeDiameter: run.diameterMm,
@@ -715,6 +728,15 @@ function processLines(lines: string[], out: Sink, warnings: string[], tile: numb
         }
       }
     }
+  }
+  // PR72: explicit WM fittings (tee/bend/valve/hydrant/…) — max qty per
+  // name so tile overlap cannot multiply one fitting.
+  for (const line of lines) {
+    const sp = parseWatermainSpecial(line);
+    if (!sp) continue;
+    matched = true;
+    const map = sp.kind === 'valve' ? out.wmValves : out.wmSpecials;
+    map.set(sp.name, Math.max(map.get(sp.name) ?? 0, sp.quantity));
   }
   return matched;
 }
@@ -1059,6 +1081,8 @@ export function assembleTranscriptTakeoff(
     demotedStructures: [],
     sewers: [],
     watermain: [],
+    wmSpecials: new Map(),
+    wmValves: new Map(),
     withheld: [],
     mentionedStructures: new Map(),
     mentionedCatchbasins: new Map(),
@@ -1257,7 +1281,8 @@ export function assembleTranscriptTakeoff(
   const reconciledBase = reconcileTakeoff({
     projectName, jobNumber: '', date: '',
     structures: out.structures, catchbasins, sewers: out.sewers, watermain: out.watermain,
-    watermainSpecials: [], watermainValves: [],
+    watermainSpecials: [...out.wmSpecials.entries()].map(([specialName, quantity]) => ({ specialName, quantity })),
+    watermainValves: [...out.wmValves.entries()].map(([valveSize, quantity]) => ({ valveSize, quantity })),
     confidence: 1, warnings, withheld: out.withheld,
   });
   // S11 forming/enrichment against the reconciled set (dedup + budget).

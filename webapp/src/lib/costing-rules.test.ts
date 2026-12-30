@@ -107,14 +107,14 @@ describe('priceTakeoff — sewers', () => {
         ],
       })
     );
-    expect(out.sewers[0]).toMatchObject({ addMaterials: 800, addLE: 400 }); // 10 * 80 / 40
+    expect(out.sewers[0]).toMatchObject({ addMaterials: 1000, addLE: 500 }); // SME $100/$50 per m
     expect(out.sewers[1]).toMatchObject({ addMaterials: 500, addLE: 250 });
     expect(out.sewers[2]).toMatchObject({ addMaterials: 880, addLE: 0 });
 
     const fees = out.sewers.slice(3).map((s) => s.runLabel);
-    expect(fees).toEqual(['VIDEO ($25/m)', 'LAYOUT', 'AS BUILT']);
+    expect(fees).toEqual(['VIDEO ($15/m)', 'LAYOUT', 'AS BUILT']);
     const video = out.sewers.find((s) => s.runLabel.includes('VIDEO'))!;
-    expect(video.addMaterials).toBe(18 * 25); // total non-line-item length * $25/m
+    expect(video.addMaterials).toBe(18 * 15); // SME $15/m
   });
 
   it('prices an extracted fee line item in place instead of duplicating it', () => {
@@ -126,7 +126,7 @@ describe('priceTakeoff — sewers', () => {
         ],
       })
     );
-    expect(out.sewers.map((s) => s.runLabel)).toEqual(['MH1-MH2', 'VIDEO', 'LAYOUT', 'AS BUILT']);
+    expect(out.sewers.map((s) => s.runLabel)).toEqual(['MH 1-MH 2', 'VIDEO', 'LAYOUT', 'AS BUILT']);
     expect(out.sewers[1].addMaterials).toBe(10 * DEFAULT_COSTING.standardFees.videoPerM);
   });
 

@@ -4,13 +4,13 @@ export const DEFAULT_PARAMS = {
   manholes: {
     truckingPerCM: 10,
     concretePerCM: 250,
-    discount: 0.35,
+    discount: 0.4, // SME/desired-sheet default (PR72)
     marginFactor: 1.1,
     fstFactor: 1,
     pstFactor: 1,
     modPerM: 718,
-    mhFC: 375,
-    cbFC: 500,
+    mhFC: 295,
+    cbFC: 395,
     laborPerHr: 110,
     frameCoverM: 0.3,
     metric: true, // 1 = metric, 0 = imperial
@@ -34,7 +34,8 @@ export const DEFAULT_PARAMS = {
     openCutFactor: 0.9,
     dualTrSep: 0.8,
     trenchClear: 0.3,
-    concPipePct: 25,
+    concPipePct: 40,
+    cpFactor: 0.6, // SEWERS V5 'CP Fctr' (desired-sheet default, PR72)
     provTax: 1,
     fedTax: 1,
     // Pipe prices per meter
@@ -74,8 +75,8 @@ export const DEFAULT_PARAMS = {
     c900_100: 32,
     c900_150: 51,
     c900_200: 84,
-    c900_250: 156,
-    c900_300: 194,
+    c900_250: 142,
+    c900_300: 165,
     concPerCM: 250,
   },
 };
@@ -147,7 +148,7 @@ export const INPUT_CELLS = {
       C: 'length',
       D: 'pipeDiameter',
       E: 'typeClass',
-      F: 'slope',
+      F: 'ocSc', // V/|| open-cut factor (1.1 native backfill) — NOT pipe slope (PR72)
       G: 'depth',
       H: 'addMaterials',
       I: 'addLE',

@@ -27,6 +27,10 @@ export async function populateTemplate(
 
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.readFile(templatePath);
+  // PR72 pricing chain: ExcelJS writes formulas with the template's stale
+  // cached values (zeros), so a viewer that trusts cached values shows
+  // $0 totals. Force a full recalculation on open in Excel/LibreOffice.
+  workbook.calcProperties.fullCalcOnLoad = true;
 
   // Break shared formula chains in columns that forceSetCellValue will write to.
   // This must happen BEFORE any fill functions are called.
@@ -53,6 +57,10 @@ export async function populateTemplate(
       `${unspecifiedStructures} structure(s) and ${unspecifiedRuns} sewer run(s) could not be classed storm or sanitary from their labels — they are listed under UNSPECIFIED at the end of the MANHOLES / SEWERS sheets, not filed under either system. Check each one's system before relying on the split.`
     );
   }
+
+  // PR72: summary M.U. % = SME 10% default (template ships 15%).
+  const summary = workbook.getWorksheet('SUMMARY OF ESTIMATE');
+  if (summary) forceSetCellValue(summary, 'J19', 0.1);
 
   fillManholes(workbook, extraction, params, layout, classification);
   fillSewers(workbook, extraction, params, layout, classification);
@@ -162,6 +170,33 @@ function addAuditSheet(
         ws.getCell(`A${row++}`).value =
           `Model fallback: the ${fb.role} model ${fb.from} was unavailable on Vertex AI (404) — this job ran those calls on ${fb.to} instead.`;
       }
+    }
+    row++;
+  }
+
+  // PR72 pricing check: never let an uncalculated/blank-price section
+  // read as a priced estimate. Formulas recalculate on open
+  // (fullCalcOnLoad); rows below carry no price until the estimator acts.
+  {
+    const ph = ws.getCell(`A${row++}`);
+    ph.value = 'PRICING CHECK — read before relying on totals';
+    ph.font = { bold: true, size: 11 };
+    ws.getCell(`A${row++}`).value =
+      'Workbook formulas recalculate on open. Any section named below is NOT fully priced — its total understates the job until the blank prices/lengths are entered.';
+    const unpriced: string[] = [];
+    const chamberRows = extraction.manholes.filter((m) => m.structureType === 'CHAMBER' || m.structureType === 'OGS');
+    if (chamberRows.length > 0) unpriced.push(`MANHOLES: ${chamberRows.length} chamber/OGS row(s) blank-price (supplier price required): ${chamberRows.map((m) => m.description).join(', ')}`);
+    const noDepth = extraction.manholes.filter((m) => m.structureType !== 'CHAMBER' && m.structureType !== 'OGS' && !(m.depth != null && m.depth > 0));
+    if (noDepth.length > 0) unpriced.push(`MANHOLES: ${noDepth.length} structure(s) with no depth — precast not priced: ${noDepth.map((m) => m.description).join(', ')}`);
+    const blankWm = extraction.watermain.filter((w) => !(w.length > 0));
+    if (blankWm.length > 0) unpriced.push(`WATERMAIN: ${blankWm.length} run(s) with blank length — not priced: ${blankWm.map((w) => w.sizeAndType).join(', ')}`);
+    if (extraction.watermain.length > 0 && extraction.watermainSpecials.length === 0 && extraction.watermainValves.length === 0) {
+      unpriced.push('WATERMAIN: no specials/valves were captured — fittings (tees/bends/valves/One Locks/tracer) are NOT in the total; count them off the plan (SME: count every fitting).');
+    }
+    if (unpriced.length === 0) ws.getCell(`A${row++}`).value = 'All sections carry prices/lengths; totals calculate on open.';
+    for (const u of unpriced) {
+      ws.getCell(`A${row++}`).value = `⚠ NOT FULLY PRICED — ${u}`;
+      extraction.warnings.push(`Pricing check: ${u}`);
     }
     row++;
   }
@@ -496,6 +531,7 @@ function fillSewers(
     setCellValue(sheet, 'P9', params.sewers.trenchClear);
     setCellValue(sheet, 'V3', params.sewers.provTax);
     setCellValue(sheet, 'V4', params.sewers.fedTax);
+    if (params.sewers.cpFactor != null) forceSetCellValue(sheet, 'V5', params.sewers.cpFactor);
   });
 
   // SHORT pre-fills its own VIDEO / LAYOUT / AS BUILT rows. Route our standard fee
@@ -555,7 +591,9 @@ function fillSewers(
     setCellValue(sheet, `C${row}`, sw.length || undefined);
     setCellValue(sheet, `D${row}`, sw.pipeDiameter || undefined);
     setCellValue(sheet, `E${row}`, sw.typeClass || undefined);
-    setCellValue(sheet, `F${row}`, sw.slope || undefined);
+    // PR72: column F is V/|| (open-cut/backfill factor, SME 1.1 native),
+    // NOT pipe slope — writing slope here zeroed trench/labour formulas.
+    forceSetCellValue(sheet, `F${row}`, sw.ocSc ?? 1.1);
     forceSetCellValue(sheet, `G${row}`, sw.depth || undefined);
     if (sw.addMaterials) setCellValue(sheet, `H${row}`, sw.addMaterials);
     if (sw.addLE) setCellValue(sheet, `I${row}`, sw.addLE);
@@ -627,7 +665,29 @@ function fillWatermain(
   const spCapacity = sp.lastRow - sp.firstRow + 1;
   warnOverflow(extraction, 'watermain specials', extraction.watermainSpecials.length, spCapacity);
   if (spSheet) {
-    extraction.watermainSpecials.slice(0, spCapacity).forEach((special, idx) => {
+    // PR72: One Locks / TRACER have template-owned rows below the specials
+    // block — route them there instead of consuming specials slots.
+    const routed = extraction.watermainSpecials.filter((special) => {
+      const ol = /^(\d+) One Locks$/i.exec(special.specialName);
+      if (ol) {
+        for (let r = sp.lastRow + 1; r <= sp.lastRow + 12; r++) {
+          if (String(spSheet.getCell(`B${r}`).value ?? '').trim().toLowerCase() === `${ol[1]} one locks`) {
+            forceSetCellValue(spSheet, `C${r}`, special.quantity);
+            return false;
+          }
+        }
+      }
+      if (/^TRACER$/i.test(special.specialName)) {
+        for (let r = sp.lastRow + 1; r <= sp.lastRow + 16; r++) {
+          if (String(spSheet.getCell(`B${r}`).value ?? '').trim().toUpperCase() === 'TRACER') {
+            forceSetCellValue(spSheet, `C${r}`, special.quantity);
+            return false;
+          }
+        }
+      }
+      return true;
+    });
+    routed.slice(0, spCapacity).forEach((special, idx) => {
       const row = sp.firstRow + idx;
       setCellValue(spSheet, `B${row}`, special.specialName);
       setCellValue(spSheet, `C${row}`, special.quantity || undefined);

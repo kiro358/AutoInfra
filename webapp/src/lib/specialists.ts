@@ -33,6 +33,11 @@
  * PR58 added S4 (COL-FRAG), the first Phase 4 specialist: a formation
  * family that was parked at n=1 (PR44) until PR56's sweep found its
  * second sighting in a second project on a second path.
+ *
+ * PR66 added dense-raster-tiling, a render-scale mechanism in the
+ * routing-mechanism mould of dual-read / image-only-locator: a located
+ * image-only office-paper page (print-to-PDF class) renders at a
+ * boosted DPI so its tiles carry full-size content density.
  */
 
 export type SpecialistId =
@@ -43,7 +48,8 @@ export type SpecialistId =
   | 'image-only-locator'
   | 'dual-read-trigger'
   | 'S2-wm-table-miner'
-  | 'S4-col-frag';
+  | 'S4-col-frag'
+  | 'dense-raster-tiling';
 
 export interface SpecialistEntry {
   id: SpecialistId;
@@ -195,6 +201,24 @@ export const SPECIALIST_REGISTRY: SpecialistEntry[] = [
       'form (c) of isDanglingRunHead in callout-parser.ts); anything else leaves the lines ' +
       'untouched.',
     killSwitchEnv: 'DISABLE_COL_FRAG',
+    killSwitchKind: 'disable-when-set',
+  },
+  {
+    id: 'dense-raster-tiling',
+    name: 'Dense-raster tiling (print-to-PDF render-scale boost)',
+    families: ['raster-image-only'],
+    origin: 'PR 66 — Keele 10533 live failure (2026-12-30): a full-size set printed to letter arrived image-only with a 792x612pt box and points-driven tiling gave it 2 tiles/page instead of ~20, returning $18k of a $377k takeoff with no error',
+    detector:
+      'A located page about to be tiled whose text layer carries <= 10 items (no usable text ' +
+      'layer; a stray stamp still qualifies) AND whose page box long edge is < 1100pt ' +
+      '(office paper: letter 792 / A4 842 / legal 1008; tabloid and ARCH B half-size plots ' +
+      'at 1224 / 1296 are excluded and keep their validated tiling) renders at a boosted ' +
+      'DPI targeting a ~6600px long edge, capped at 600 DPI (letter lands at exactly 600 ' +
+      '-> 20 tiles, inside the per-page cap). Both signals are read at tile-planning time ' +
+      'from the page text extraction; an unreadable signal refuses the boost (fail-closed). ' +
+      'PR66 census: zero of 135 golden pages satisfy the conjunction. Firings are recorded ' +
+      'per page (denseRasterDpi in PageDiagnostics) and in the AUDIT sheet.',
+    killSwitchEnv: 'DISABLE_DENSE_RASTER_TILING',
     killSwitchKind: 'disable-when-set',
   },
 ];

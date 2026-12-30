@@ -13,6 +13,9 @@ import {
   isNonMainlineSewer,
   isNonStructure,
   tilesNeededPerPage,
+  denseRasterBoostDpi,
+  DENSE_RASTER_MAX_DIM_PT,
+  DENSE_RASTER_MAX_TEXT_ITEMS,
   findDegenerateRepetition,
   stripDegenerateKeys,
   parseWatermainFacts,
@@ -459,6 +462,77 @@ describe('tilesNeededPerPage — per-page tile budget from sheet geometry', () =
     for (const [w, h] of sheets) {
       expect(tilesNeededPerPage(w * IN, h * IN)).toBeLessThanOrEqual(24);
     }
+  });
+
+  it('plans at an explicit DPI when one is given (PR66 boosted pages)', () => {
+    // Letter landscape at 600 DPI: 6600x5100px -> cols 5, rows 4.
+    expect(tilesNeededPerPage(11 * IN, 8.5 * IN, 600)).toBe(20);
+    // The default-DPI plan for the same page is the Keele failure: 2.
+    expect(tilesNeededPerPage(11 * IN, 8.5 * IN)).toBe(2);
+  });
+});
+
+describe('denseRasterBoostDpi — print-to-PDF render-scale detector (PR66)', () => {
+  const IN = 72;
+  // Keele 10533: letter landscape, zero text items (print-to-PDF raster).
+  const keele = { w: 792, h: 612, items: 0 };
+
+  it('boosts an image-only letter page to 600 DPI (20 tiles, full-size density)', () => {
+    expect(denseRasterBoostDpi(keele.w, keele.h, keele.items)).toBe(600);
+    expect(tilesNeededPerPage(keele.w, keele.h, 600)).toBe(20);
+    // Portrait letter is the same class.
+    expect(denseRasterBoostDpi(612, 792, 0)).toBe(600);
+    expect(tilesNeededPerPage(612, 792, 600)).toBe(20);
+  });
+
+  it('boosts A4 and legal image-only pages toward the 6600px long edge', () => {
+    // A4 landscape 842x595: round(6600 / (842/72)) = 564.
+    expect(denseRasterBoostDpi(842, 595, 0)).toBe(564);
+    expect(tilesNeededPerPage(842, 595, 564)).toBeLessThanOrEqual(24);
+    // Legal landscape 1008x612: round(6600 / 14) = 471.
+    expect(denseRasterBoostDpi(1008, 612, 0)).toBe(471);
+    expect(tilesNeededPerPage(1008, 612, 471)).toBeLessThanOrEqual(24);
+  });
+
+  it('tolerates a stray stamp but refuses any real text layer', () => {
+    expect(denseRasterBoostDpi(keele.w, keele.h, 3)).toBe(600);
+    expect(denseRasterBoostDpi(keele.w, keele.h, DENSE_RASTER_MAX_TEXT_ITEMS)).toBe(600);
+    expect(denseRasterBoostDpi(keele.w, keele.h, DENSE_RASTER_MAX_TEXT_ITEMS + 1)).toBeNull();
+    // A letter page with a real text layer (golden letter pages carry 79+).
+    expect(denseRasterBoostDpi(612, 792, 79)).toBeNull();
+    expect(denseRasterBoostDpi(keele.w, keele.h, 500)).toBeNull();
+  });
+
+  it('refuses half-size plots and full-size sheets, image-only or not', () => {
+    // Gerrard class: tabloid image-only keeps its validated tiling.
+    expect(denseRasterBoostDpi(792, 1224, 0)).toBeNull();
+    expect(denseRasterBoostDpi(1224, 792, 0)).toBeNull();
+    // ARCH B / C / E, A1 — all at or above the threshold.
+    expect(denseRasterBoostDpi(18 * IN, 12 * IN, 0)).toBeNull();
+    expect(denseRasterBoostDpi(24 * IN, 18 * IN, 0)).toBeNull();
+    expect(denseRasterBoostDpi(48 * IN, 36 * IN, 0)).toBeNull();
+    expect(denseRasterBoostDpi(2384, 1684, 0)).toBeNull();
+    // The threshold itself is exclusive.
+    expect(denseRasterBoostDpi(DENSE_RASTER_MAX_DIM_PT, 612, 0)).toBeNull();
+    expect(denseRasterBoostDpi(DENSE_RASTER_MAX_DIM_PT - 1, 612, 0)).not.toBeNull();
+  });
+
+  it('caps the boost at 600 DPI however small the page', () => {
+    expect(denseRasterBoostDpi(5 * IN, 7 * IN, 0)).toBe(600);
+    expect(tilesNeededPerPage(5 * IN, 7 * IN, 600)).toBeLessThanOrEqual(24);
+  });
+
+  it('is a no-op when the base DPI already reaches the target', () => {
+    expect(denseRasterBoostDpi(keele.w, keele.h, 0, 600)).toBeNull();
+    expect(denseRasterBoostDpi(keele.w, keele.h, 0, 300)).toBe(600);
+  });
+
+  it('fails closed on degenerate signals', () => {
+    expect(denseRasterBoostDpi(0, 0, 0)).toBeNull();
+    expect(denseRasterBoostDpi(-792, 612, 0)).toBeNull();
+    expect(denseRasterBoostDpi(keele.w, keele.h, -1)).toBeNull();
+    expect(denseRasterBoostDpi(NaN, 612, 0)).toBeNull();
+    expect(denseRasterBoostDpi(keele.w, keele.h, NaN)).toBeNull();
   });
 });
 

@@ -132,15 +132,69 @@ const TILE_OVERLAP = envNumber(process.env.TILE_OVERLAP, 160);
 // (the Math.ceil on the rasterized viewport and the Math.max(1, ...) floor on
 // step are deliberate — keep them identical or the two can silently disagree by
 // a tile). Exported so extraction.test.ts can pin the arithmetic.
-export function tilesNeededPerPage(widthPt: number, heightPt: number): number {
+export function tilesNeededPerPage(widthPt: number, heightPt: number, dpi: number = TILE_DPI): number {
   const step = Math.max(1, TILE_PX - TILE_OVERLAP);
-  const W = Math.ceil(widthPt * (TILE_DPI / 72));
-  const H = Math.ceil(heightPt * (TILE_DPI / 72));
+  const W = Math.ceil(widthPt * (dpi / 72));
+  const H = Math.ceil(heightPt * (dpi / 72));
   const cols = Math.max(1, Math.ceil((W - TILE_OVERLAP) / step));
   const rows = Math.max(1, Math.ceil((H - TILE_OVERLAP) / step));
   return cols * rows;
 }
 const MAX_TILES_PER_PAGE = Number(process.env.PER_PAGE) || 24;
+
+// Dense-raster tiling (PR66): a full-size sheet printed to office paper
+// (the "Microsoft: Print To PDF" class — Keele 10533, 2026-12-30) arrives
+// as an image-only page with a LETTER page box (792x612pt, zero text
+// items, the drawing stored as 600ppi JPEG tiles). Points-driven tiling
+// gives it 2 tiles where the same sheet at full size gets ~20, so every
+// callout is illegible in-tile and the takeoff comes back near-empty
+// ($18k of a $377k job) with no error anywhere. The information is in
+// the file — rendered at 400 DPI the sheet is fully legible — so the
+// fix is render scale, not extraction: a located page that is BOTH
+// image-only (near-zero text items — no usable text layer to read
+// instead) AND office-paper-sized (long edge under the half-size-plot
+// class) is rendered at a boosted DPI that restores full-size
+// content-per-tile. Fail-closed conjunction, census-picked thresholds
+// (PR66 census over the 26 golden projects, 135 pages):
+//  - maxDim < 1100pt admits letter (792) / A4 (842) / legal (1008) and
+//    excludes tabloid / ARCH B half-size plots (1224 / 1296) — Gerrard's
+//    image-only pages are tabloid and keep their validated tiling; the
+//    half-size class is priced separately, not silently retiled.
+//  - items <= 10 admits a stray stamp on a flattened page and excludes
+//    any real text layer (the smallest text-bearing small page in the
+//    corpus carries 18 items; title-block-only layers run to dozens).
+// Zero golden pages satisfy the conjunction. Boost targets a ~6600px
+// long edge (a 36in sheet at TILE_DPI is 5400px, 48in is 7200px),
+// capped at 600 DPI — the embedded raster's own resolution in the
+// print-to-PDF class; rendering past it invents no detail. Letter
+// lands at exactly 600 DPI -> 20 tiles, inside MAX_TILES_PER_PAGE.
+// Kill switch: DISABLE_DENSE_RASTER_TILING (registry entry
+// 'dense-raster-tiling' in specialists.ts).
+export const DENSE_RASTER_MAX_DIM_PT = 1100;
+export const DENSE_RASTER_MAX_TEXT_ITEMS = 10;
+export const DENSE_RASTER_TARGET_LONG_EDGE_PX = 6600;
+export const DENSE_RASTER_MAX_DPI = 600;
+
+/**
+ * The boosted render DPI for one page, or null when the page is not in
+ * the dense-raster class (or the base DPI already reaches the target).
+ * Pure: the caller owns the kill switch and the signal extraction.
+ */
+export function denseRasterBoostDpi(
+  widthPt: number,
+  heightPt: number,
+  textItems: number,
+  baseDpi: number = TILE_DPI,
+): number | null {
+  const maxDimPt = Math.max(widthPt, heightPt);
+  if (!(widthPt > 0) || !(heightPt > 0) || maxDimPt >= DENSE_RASTER_MAX_DIM_PT) return null;
+  if (!(textItems >= 0) || textItems > DENSE_RASTER_MAX_TEXT_ITEMS) return null;
+  const dpi = Math.min(
+    DENSE_RASTER_MAX_DPI,
+    Math.round(DENSE_RASTER_TARGET_LONG_EDGE_PX / (maxDimPt / 72)),
+  );
+  return dpi > baseDpi ? dpi : null;
+}
 
 // Tile-loss recovery ladder (PR19). The primary batch pass and its one
 // batch-shaped re-issue of missing tiles are unchanged; these caps bound
@@ -1296,6 +1350,12 @@ async function extractFromPDFInner(
     degenerateRecovered: 0,
     blocks: null as number | null,
   };
+  // PR66 dense-raster tiling firings (page -> boosted DPI), recorded by
+  // resolveTileDpi at tile-planning time and stamped onto the page
+  // diagnostics + specialists record by attachDiagnostics. Unlike the
+  // rest of the diagnostics state this one DOES feed a decision (the
+  // render DPI) — it is written before rendering, read after.
+  const denseRasterFirings = new Map<number, number>();
 
   const ai = getGenAI();
   // Per-role clients (PR34): each role calls through a client built for
@@ -1728,6 +1788,21 @@ async function extractFromPDFInner(
       if (dualReadPages.length > 0) {
         specialists['dual-read-trigger'] = { fired: dualReadPages.length, pages: dualReadPages };
       }
+      // PR66: dense-raster tiling firings, recorded at tile-planning
+      // time (resolveTileDpi). Detail carries the boosted DPI per
+      // firing count so the record shows the render scale actually used.
+      if (denseRasterFirings.size > 0) {
+        const detail: Record<string, number> = {};
+        for (const dpi of denseRasterFirings.values()) {
+          const k = `dpi${dpi}`;
+          detail[k] = (detail[k] ?? 0) + 1;
+        }
+        specialists['dense-raster-tiling'] = {
+          fired: denseRasterFirings.size,
+          pages: [...denseRasterFirings.keys()].sort((a, b) => a - b),
+          detail,
+        };
+      }
       if (classificationInput?.pageTexts) {
         const locatedSet = new Set(pages.map((p) => p.page));
         let decodedItems = 0;
@@ -1744,6 +1819,13 @@ async function extractFromPDFInner(
       if (classificationInput?.specialistFirings) {
         Object.assign(specialists, classificationInput.specialistFirings);
       }
+      // PR66: stamp the boosted render DPI onto the pages it fired on,
+      // so the per-page record (and the AUDIT sheet built from it)
+      // shows the scale each page was actually read at.
+      const stampedPages = denseRasterFirings.size === 0 ? pages : pages.map((pd) => {
+        const dpi = denseRasterFirings.get(pd.page);
+        return dpi != null ? { ...pd, denseRasterDpi: dpi } : pd;
+      });
       facts.diagnostics = buildExtractionDiagnostics({
         mode,
         durationMs: Date.now() - runStartedAt,
@@ -1754,7 +1836,7 @@ async function extractFromPDFInner(
           finalPages,
           tileAllFallback,
         },
-        pages,
+        pages: stampedPages,
         tiles,
         sources,
         finalFacts: facts,
@@ -1766,6 +1848,46 @@ async function extractFromPDFInner(
       return facts;
     };
 
+    // PR66 dense-raster tiling: resolve per-page boosted render DPIs
+    // for the pages about to be tiled. Signals (page box + text-item
+    // count) come from the page text extraction — the locator union's
+    // whole-document pass when it ran, else one deterministic pass over
+    // exactly these pages. Any failure refuses every boost
+    // (fail-closed: today's uniform-DPI render). Firings are recorded
+    // for attachDiagnostics; the returned map feeds the renderer and
+    // the planned-tiles accounting so the two never disagree.
+    const resolveTileDpi = async (pages: number[]): Promise<Map<number, number>> => {
+      const out = new Map<number, number>();
+      if (pages.length === 0 || isSpecialistDisabled('dense-raster-tiling')) return out;
+      try {
+        const known = new Map((unionPageTexts ?? []).map((pt) => [pt.page, pt]));
+        const missing = pages.filter((p) => !known.has(p));
+        if (missing.length > 0) {
+          for (const pt of await extractPageText(pdfBuffer, missing)) known.set(pt.page, pt);
+        }
+        for (const p of pages) {
+          const pt = known.get(p);
+          if (!pt) continue;
+          const dpi = denseRasterBoostDpi(pt.width, pt.height, pt.items.length);
+          if (dpi != null) {
+            out.set(p, dpi);
+            denseRasterFirings.set(p, dpi);
+          }
+        }
+        if (out.size > 0) {
+          console.log(
+            `      [extraction.ts] Dense-raster tiling: image-only office-paper page(s) ` +
+            `${[...out.entries()].map(([p, dpi]) => `p${p} @${dpi}dpi`).join(', ')} ` +
+            `(base ${TILE_DPI}dpi) — print-to-PDF class, rendering at full-size content density.`
+          );
+        }
+      } catch (e: any) {
+        console.warn(`      [extraction.ts] Dense-raster tiling check failed (${e.message}); rendering at base DPI.`);
+        return new Map();
+      }
+      return out;
+    };
+
     // Render + upload tiles for `pages`, batch them, and transcribe each batch
     // verbatim with getTranscriptionPrompt (no takeoff interpretation — see
     // modular-prompts.ts). Shared by EXTRACTION_MODE=transcribe (all located
@@ -1774,6 +1896,11 @@ async function extractFromPDFInner(
     const transcribeTiles = async (pages: number[]): Promise<TileTranscript[]> => {
       if (pages.length === 0) return [];
 
+      // PR66: per-page render DPI (dense-raster boost) — resolved
+      // before planning so planned/rendered accounting uses the same
+      // geometry the renderer will.
+      const dpiByPage = await resolveTileDpi(pages);
+
       // Diagnostics: plan the tile geometry for exactly the pages being
       // tiled, so rendered/transcribed/lost counts attribute per page.
       tileAcc.ran = true;
@@ -1781,13 +1908,14 @@ async function extractFromPDFInner(
       const maxTilesTotal = Math.min(Number(process.env.MAX_TILES_TOTAL) || 320, pages.length * PER_PAGE);
       tileAcc.plannedPages = pages.map((p) => {
         const d = pageDimsPt(p);
-        return { page: p, planned: d ? tilesNeededPerPage(d.width, d.height) : 0 };
+        return { page: p, planned: d ? tilesNeededPerPage(d.width, d.height, dpiByPage.get(p) ?? TILE_DPI) : 0 };
       });
 
       let tiles: Buffer[] = [];
       try {
         tiles = await renderTilesFlat(pdfBuffer, pages, {
           dpi: TILE_DPI, tilePx: TILE_PX, overlapPx: TILE_OVERLAP, maxTilesPerPage: PER_PAGE, maxTilesTotal,
+          dpiByPage: dpiByPage.size > 0 ? dpiByPage : undefined,
         });
         tileAcc.rendered = tiles.length;
         tileAcc.perPageRendered = deriveRenderedPerPage(tileAcc.plannedPages, PER_PAGE, maxTilesTotal, tiles.length);
@@ -2285,6 +2413,10 @@ async function extractFromPDFInner(
       let tileParts: any[] = [];
       let spRenderFailed = false;
       let spRenderedCount: number | null = null;
+      // PR66: dense-raster per-page DPI, resolved even when tiles are
+      // memoized so the firing record (and planned accounting below)
+      // describes the tiles actually consumed on every repeat.
+      const spDpiByPage = await resolveTileDpi(unionPages);
       const memoedTiles = REUSE_PREP ? tilePartsMemo.get(sourceHash) : undefined;
       if (memoedTiles) {
         tileParts = memoedTiles;
@@ -2300,6 +2432,7 @@ async function extractFromPDFInner(
           const maxTilesTotal = Math.min(Number(process.env.MAX_TILES_TOTAL) || 320, nPages * PER_PAGE);
           const tiles = await renderTilesFlat(pdfBuffer, unionPages, {
             dpi: TILE_DPI, tilePx: TILE_PX, overlapPx: TILE_OVERLAP, maxTilesPerPage: PER_PAGE, maxTilesTotal,
+            dpiByPage: spDpiByPage.size > 0 ? spDpiByPage : undefined,
           });
           spRenderedCount = tiles.length;
           tileParts = await uploadTiles(tiles);
@@ -2531,7 +2664,7 @@ async function extractFromPDFInner(
       // transcription fields stay null.
       const spPlannedPages = unionPages.map((p) => {
         const d = pageDimsPt(p);
-        return { page: p, planned: d ? tilesNeededPerPage(d.width, d.height) : 0 };
+        return { page: p, planned: d ? tilesNeededPerPage(d.width, d.height, spDpiByPage.get(p) ?? TILE_DPI) : 0 };
       });
       const spPerPageCap = MAX_TILES_PER_PAGE;
       const spTotalCap = Math.min(Number(process.env.MAX_TILES_TOTAL) || 320, (unionPages.length || 1) * spPerPageCap);

@@ -51,7 +51,7 @@ const byLabel = (facts: ReturnType<typeof assembleTranscriptTakeoff>, want: stri
   facts.structures.find((x) => x.description.replace(/\s/g, '') === want);
 
 describe('specialist registry (PR47 Phase 1)', () => {
-  it('registers exactly the six formalised proto-specialists plus S2 (PR48) and S4 (PR58)', () => {
+  it('registers exactly the six formalised proto-specialists plus S2 (PR48), S4 (PR58) and dense-raster-tiling (PR66)', () => {
     expect(SPECIALIST_REGISTRY.map((s) => s.id)).toEqual([
       'S6-detached-elevation',
       'S7-enumeration-scope',
@@ -61,7 +61,16 @@ describe('specialist registry (PR47 Phase 1)', () => {
       'dual-read-trigger',
       'S2-wm-table-miner',
       'S4-col-frag',
+      'dense-raster-tiling',
     ]);
+  });
+
+  it('dense-raster-tiling kill switch: DISABLE_DENSE_RASTER_TILING follows disable-when-set', () => {
+    const id: SpecialistId = 'dense-raster-tiling';
+    const env = (v?: string) => (v === undefined ? {} : { DISABLE_DENSE_RASTER_TILING: v });
+    expect(isSpecialistDisabled(id, env())).toBe(false);
+    expect(isSpecialistDisabled(id, env('false'))).toBe(false);
+    expect(isSpecialistDisabled(id, env('1'))).toBe(true);
   });
 
   it('S4 kill switch: DISABLE_COL_FRAG follows disable-when-set', () => {

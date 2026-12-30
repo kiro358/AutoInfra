@@ -409,6 +409,12 @@ export interface PageDiagnostics {
   wmTableHook?: boolean;
   /** The candidate-signal values behind an S2 vision-hook firing. */
   wmTableHookSignals?: { kind: string; title: string; items: number; singleCharFraction: number };
+  /** PR66 dense-raster tiling: this image-only office-paper page (the
+   *  print-to-PDF class) was rendered at this boosted DPI instead of
+   *  the base tile DPI, so its tiles carry full-size content density.
+   *  Absent when the page rendered at the base DPI. tilesPlanned for
+   *  the page is computed at this DPI. */
+  denseRasterDpi?: number;
 }
 
 /** Tile-pipeline totals for one run. "Planned" sums tilesNeededPerPage over

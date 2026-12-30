@@ -668,6 +668,17 @@ function processLines(lines: string[], out: Sink, warnings: string[], tile: numb
     const run = parseRunCallout(line);
     if (run) {
       matched = true;
+      // PR74: sub-100mm stated diameter is not sewer pipe (Keele 50mm
+      // HDPE snapped to a false 100mm sewer run). Flag, don't form.
+      if ((run.rawDiameterMm ?? run.diameterMm) < 100 && !run.existing) {
+        out.withheld.push({
+          entity: `${run.length}m-${run.rawDiameterMm}mm`, field: 'diameter', kind: 'withheld',
+          question: `Run "${line}" states ${run.rawDiameterMm}mm — below sewer pipe sizes, not formed as a sewer run (verify: service/drain?).`,
+          defaultApplied: null,
+        });
+        warnings.push(`Scope: sub-100mm run not formed as sewer: "${line}"`);
+        continue;
+      }
       // PR72 SME property-line scope: "BY CITY OF …" runs are municipal
       // scope — excluded, never silently (AUDIT question + warning).
       const cityScope = run.cityScope || lines.some((l) => /\bBY\s+(?:THE\s+)?CITY\s+OF\b/i.test(l));

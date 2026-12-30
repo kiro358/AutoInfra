@@ -57,6 +57,23 @@ describe('priceTakeoff — structures', () => {
     expect(out.manholes[0].diameter).toBe(1200);
   });
 
+  it('PR75: JF/valve/BFP priced as regular manholes; CULTEC stays unpriced', () => {
+    const st = (description: string, structureType: 'CHAMBER'|'OGS') => ({
+      description, topElevation: null, lowInvert: null, highInvert: null,
+      pipeOutDiameter: null, structureType, depth: null, diameter: null,
+    });
+    const out = priceTakeoff(emptyFacts({ structures: [
+      st('JF 4-1-1','OGS'), st('VALVE CHAMBER','CHAMBER'), st('BFP','CHAMBER'), st('CULTEC 150XLHD','CHAMBER'),
+    ]}));
+    const by = Object.fromEntries(out.manholes.map((m) => [m.description, m]));
+    expect(by['JF 4-1-1']).toMatchObject({ diameter: 1200, depth: 3.0 });
+    expect(by['VALVE CHAMBER']).toMatchObject({ diameter: 1500, depth: 3.0, addMaterials: 3000, addLE: 3000 });
+    expect(by['BFP']).toMatchObject({ diameter: 1500, depth: 3.0 });
+    expect(by['CULTEC 150XLHD'].diameter).toBeNull();
+    expect(out.withheld?.some((w) => w.entity === 'JF 4-1-1' && w.field === 'depth'
+      && w.question.includes('MANHOLE-PROXY'))).toBe(true);
+  });
+
   it('charges drop structures material AND labor', () => {
     const out = priceTakeoff(
       emptyFacts({

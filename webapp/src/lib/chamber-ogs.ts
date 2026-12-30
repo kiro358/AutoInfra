@@ -28,6 +28,22 @@ export const CHAMBER_OGS_MAX_FACTS = 8;
 
 export type ChamberShape = 'A' | 'B' | 'C';
 
+/**
+ * PR75 (Kiro 2026-12-30): Jellyfish, valve chamber and BFP are priced
+ * as regular manholes (manhole-proxy), flagged, in their own workbook
+ * section — not storm/sanitary. CULTEC and other chamber systems stay
+ * blank + supplier-quote question. This predicate is the single
+ * definition costing + spreadsheet share.
+ */
+export function isManholeProxyChamber(description: string): boolean {
+  const d = description.toUpperCase();
+  return /\bJELLYFISH\b/.test(d)
+    || /^JF\s*-?\s*\d/.test(d)
+    || /\bVALVE\s+CHAMBER\b/.test(d)
+    || /^BFP\b/.test(d)
+    || /\bBACKFLOW\s+PREVENTER\b/.test(d);
+}
+
 export interface ChamberCandidate {
   label: string;
   model: string | null;
@@ -220,6 +236,18 @@ function priceQuestion(c: {
     c.bedAreaM2 != null ? `stated area ${c.bedAreaM2} m²` : null,
     c.storageVolumeM3 != null ? `stated volume ${c.storageVolumeM3} m³` : null,
   ].filter(Boolean).join(', ');
+  if (isManholeProxyChamber(c.label)) {
+    return {
+      entity: c.label,
+      field: 'price',
+      kind: 'defaulted',
+      question:
+        `⚠ MANHOLE-PROXY PRICE: ${c.label}${stated ? ` (${stated})` : ''} is priced as a regular ` +
+        `manhole (precast lookup by diameter/depth) in the separate CHAMBERS section, per Kiro ` +
+        `2026-12-30 — this is a proxy, not a supplier quote. Confirm/replace with the supplier price.`,
+      defaultApplied: { value: 'regular manhole pricing', source: 'Kiro direction 2026-12-30 (PR75): JF/valve chamber/BFP as regular manholes, flagged, separate section' },
+    };
+  }
   return {
     entity: c.label,
     field: 'price',
@@ -310,10 +338,11 @@ export function applyChamberOgs(
     });
     formed++;
     shapes[c.shape]++;
-    warnings.push(
-      `Chamber/OGS system ${c.label} formed by S11 (shape ${c.shape}) — listed as a structure row ` +
-      `with no price; enter the supplier price.`,
-    );
+    warnings.push(isManholeProxyChamber(c.label)
+      ? `⚠ ${c.label} formed by S11 (shape ${c.shape}) — priced as a regular manhole (proxy) in the ` +
+        `separate CHAMBERS section; confirm the supplier price.`
+      : `Chamber/OGS system ${c.label} formed by S11 (shape ${c.shape}) — listed as a structure row ` +
+        `with no price; enter the supplier price.`);
   }
 
   // Every chamber row carries the blank-price question (AUDIT), once.

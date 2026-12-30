@@ -4,7 +4,7 @@ export const DEFAULT_PARAMS = {
   manholes: {
     truckingPerCM: 10,
     concretePerCM: 250,
-    discount: 0.4, // SME/desired-sheet default (PR72)
+    discount: 0.4, // %DISCOUNT in percent points as written on desired sheet (Keele F5=0.4 -> factor 0.996; PR74)
     marginFactor: 1.1,
     fstFactor: 1,
     pstFactor: 1,

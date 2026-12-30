@@ -51,7 +51,7 @@ const MANHOLE_GROUPS: ParamGroup[] = [
     groupTitle: 'Crew Labor & Factors',
     fields: [
       { key: 'laborPerHr', label: 'Crew Labor Rate', unit: '$/hr', step: 1, description: 'Blended hourly structure installation crew rate' },
-      { key: 'discount', label: 'Discount Multiplier', unit: 'factor', step: 0.01, description: 'Supplier discount applied to modular lists' },
+      { key: 'discount', label: '% Discount', unit: '%', step: 0.01, description: 'Supplier discount in percent points, as written in the %DISCOUNT cell (0.4 = 0.4%)' },
       { key: 'marginFactor', label: 'Margin Multiplier', unit: 'factor', step: 0.01, description: 'Contractor markup margin multiplier' },
       { key: 'fstFactor', label: 'FST Multiplier', unit: 'factor', step: 0.01, description: 'Federal sales tax multiplier' },
       { key: 'pstFactor', label: 'PST Multiplier', unit: 'factor', step: 0.01, description: 'Provincial sales tax multiplier' },

@@ -27,6 +27,10 @@ import { snapToPipeDiameter, normalizeSlope } from './geometry';
 export interface ParsedRun {
   length: number;
   diameterMm: number;
+  /** Diameter as stated, before snapping to standard sizes. Sub-100mm
+   *  stated diameters are not sewer pipe (PR74: Keele 50mm HDPE was
+   *  snapped to a false 100mm sewer run). */
+  rawDiameterMm?: number;
   system: 'STORM' | 'SAN' | 'UNKNOWN';
   material: string | null;
   typeClass: number | null;
@@ -155,6 +159,7 @@ function buildRun(line: string, length: number, rawDiameter: number): ParsedRun 
   return {
     length,
     diameterMm: snapToPipeDiameter(rawDiameter),
+    ...(rawDiameter !== snapToPipeDiameter(rawDiameter) ? { rawDiameterMm: rawDiameter } : {}),
     system,
     material: mat ? mat[1].replace(/\s+/g, ' ').trim().toUpperCase() : null,
     typeClass: parseTypeClass(line, mat),
@@ -667,6 +672,20 @@ export function parseStructureLabel(line: string): ParsedStructure | null {
       diameterMm: bareDia && [900, 1200, 1500, 1800, 2400, 3000, 3600].includes(parseInt(bareDia[1], 10)) ? parseInt(bareDia[1], 10) : null,
       existing: LEADING_EX_RE.test(line),
       system: letterCtl[1] ? 'SAN' : undefined,
+    };
+  }
+
+  // PR74: diameter-first manhole ("2400 MH", "2400mmØ MH", Keele's
+  // unnumbered 2400 structure, desired -$21,953 when missed). Whole
+  // line anchored apart from status prefix / trailing parenthetical,
+  // so a pipe callout ("2400mm STM") or detail title cannot mint one.
+  const diaFirstMh = /^\s*(EX\.?\s+|(?:NEW|PROP(?:OSED)?|PR)\.?\s+)?(900|1200|1500|1800|2400|3000|3600)\s*(?:mm)?\s*[ØO]?\s+(?:DIA\.?\s+)?MH\b\s*(?:\([^)]*\))?\s*$/i.exec(line);
+  if (diaFirstMh) {
+    return {
+      label: `MH ${diaFirstMh[2]}`,
+      kind: 'MH',
+      diameterMm: parseInt(diaFirstMh[2], 10),
+      existing: Boolean(diaFirstMh[1] && /^EX/i.test(diaFirstMh[1])) || LEADING_EX_RE.test(line),
     };
   }
 

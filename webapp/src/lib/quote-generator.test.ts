@@ -48,8 +48,8 @@ describe('quote totals', () => {
       { ...ex, sewers: ex.sewers.filter((s) => !s.isLineItem).map((s) => ({ ...s, addMaterials: 0, addLE: 0 })) },
       PARAMS
     );
-    // /INS: 10m * (80 + 40); fees: VIDEO 10*25 + LAYOUT 5000 + AS BUILT 5000
-    expect(estimateSewerTotal(ex, PARAMS) - withoutAddOns).toBeCloseTo(1200 + 250 + 10000, 6);
+    // /INS: 10m*(100+50); fees: VIDEO 10*15 + LAYOUT 5000 + AS BUILT 5000
+    expect(estimateSewerTotal(ex, PARAMS) - withoutAddOns).toBeCloseTo(1500 + 150 + 10000, 6);
   });
 
   it('marks each section up by its own margin factor', () => {

@@ -86,12 +86,13 @@ export const DEFAULT_COSTING: CostingRules = {
     ddicbFC: 715,
   },
   pipeAddOns: {
-    insulation: { mtrlPerM: 80, lePerM: 40 },
+    // SME 2026-12-30 round 3: insulation $100/m material + $50/m labour.
+    insulation: { mtrlPerM: 100, lePerM: 50 },
     connection: { mtrl: 500, le: 250 },
     wye: { mtrl: 880 },
   },
   standardFees: {
-    videoPerM: 25,
+    videoPerM: 15, // SME $15/linear metre (PR72)
     layout: 5000,
     asBuilt: 5000,
   },
@@ -186,6 +187,16 @@ function getCleanMHTokens(label: string): string[] {
   return cleanLabel.split('-').filter(Boolean);
 }
 
+/** PR72 SME display naming: spaced structure/run endpoint labels
+ *  ("MH 8", "CBMH 6", "JF 4-1-1", "MH 10-MH 9 /INS.") in the workbook,
+ *  without changing fact identity/scoring upstream. */
+export function displayLabel(label: string): string {
+  return (label || '')
+    .replace(/\b(DDICB|DCBMH|DICB|CBMH|DCB|STMH|SANMH|MHTEE|OCS|FES|CB|MH|HS|HW|OS|JF|EF)(\d)/g, '$1 $2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Apply costing rules and deterministic geometry derivation to raw facts,
  * producing a fully-priced ExtractionResult ready for the spreadsheet template.
@@ -201,6 +212,23 @@ export function priceTakeoff(
   // never changes a value — the defaults below are exactly the ones that
   // were always applied; they just stop being silent.
   const withheld: WithheldItem[] = [...(facts.withheld ?? [])];
+
+  // PR72 SME conventions: run depth populated (desired-sheet 1.5m pattern
+  // when unstated) and V/|| = 1.1 native backfill. Recorded once, not per
+  // run, so the AUDIT sheet states the convention without flooding it.
+  const sewerDepthDefaulted = facts.sewers.filter((s) => !s.isLineItem && s.depth == null).length;
+  if (sewerDepthDefaulted > 0) {
+    withheld.push({
+      entity: 'Sewer runs', field: 'depth', kind: 'defaulted',
+      question: `Run depth not stated for ${sewerDepthDefaulted} sewer run(s) — the desired-sheet default 1.5m was priced so trench/labour calculate. Confirm depths (insulation upvert<1.2m check needs them).`,
+      defaultApplied: { value: 1.5, source: 'SME/desired-sheet convention default (PR72)' },
+    });
+    withheld.push({
+      entity: 'Sewer runs', field: 'ocSc', kind: 'defaulted',
+      question: 'V/|| backfill factor priced at 1.1 native backfill for every run (SME default; soil report governs in reality).',
+      defaultApplied: { value: 1.1, source: 'SME convention default (PR72)' },
+    });
+  }
 
   // --- Sewers first (manhole diameters depend on connected pipe sizes) ---
   const sewers: SewerRun[] = facts.sewers.map((s, i) => {
@@ -249,12 +277,13 @@ export function priceTakeoff(
     }
     return {
       item: i + 1,
-      runLabel: s.runLabel,
+      runLabel: displayLabel(s.runLabel),
       length: s.length,
       pipeDiameter: s.pipeDiameter,
       typeClass,
       slope: s.slope,
-      depth: s.depth,
+      ocSc: 1.1,
+      depth: s.depth ?? (s.isLineItem ? null : 1.5),
       addMaterials,
       addLE,
       isLineItem: s.isLineItem,
@@ -288,15 +317,17 @@ export function priceTakeoff(
 
     let depth = st.depth;
     if (st.topElevation !== null && inv !== null && inv !== undefined) {
-      const calc = Math.round((st.topElevation - inv) * 100) / 100;
+      // PR72 SME: CBMH depth = TG/rim to lowest invert + 0.3m sump.
+      const sump = /CBMH/i.test(st.description) ? 0.3 : 0;
+      const calc = Math.round((st.topElevation - inv + sump) * 100) / 100;
       if (calc > 0) {
         depth = calc;
         withheld.push({
           entity: st.description,
           field: 'depth',
           kind: 'derived',
-          question: `Depth not stated as such; computed from the read rim and invert elevations (top − low invert).`,
-          defaultApplied: { value: calc, source: 'derived: topElevation − lowInvert' },
+          question: `Depth not stated as such; computed from the read rim and invert elevations (top − low invert${/CBMH/i.test(st.description) ? ' + 0.3m CBMH sump (SME)' : ''}).`,
+          defaultApplied: { value: calc, source: /CBMH/i.test(st.description) ? 'derived: topElevation − lowInvert + 0.3 (SME CBMH sump)' : 'derived: topElevation − lowInvert' },
         });
       }
     }
@@ -409,7 +440,7 @@ export function priceTakeoff(
 
     return {
       item: i + 1,
-      description: st.description,
+      description: displayLabel(st.description),
       topElevation: st.topElevation,
       lowInvert: st.lowInvert,
       highInvert: st.highInvert,
@@ -556,7 +587,7 @@ export function priceTakeoff(
     specialName: sp.specialName,
     quantity: sp.quantity,
     costEach: 0,
-    thrustBlock: 0,
+    thrustBlock: 1, // desired-sheet convention (PR72)
     anodeCost: rules.watermain.specialAnodeCost,
     laborEach: 0,
   }));

@@ -133,7 +133,7 @@ describe('populateTemplate — sewer fees (SHORT)', () => {
     expect(labels.filter((l) => l.includes('LAYOUT'))).toHaveLength(1);
     expect(labels.filter((l) => l.includes('AS BUILT'))).toHaveLength(1);
     expect(val(wb, 'SEWERS (1)', 'B19')).toBeNull(); // nothing appended after the 5 runs
-    expect(val(wb, 'SEWERS (1)', 'H52')).toBe(50 * 25); // overrides the template's =15*C57
+    expect(val(wb, 'SEWERS (1)', 'H52')).toBe(50 * 15); // SME $15/m
     expect(val(wb, 'SEWERS (1)', 'H53')).toBe(5000);
     expect(val(wb, 'SEWERS (1)', 'H54')).toBe(5000);
   });
@@ -149,28 +149,28 @@ describe('populateTemplate — row capacity', () => {
     const structures = Array.from({ length: 40 }, (_, i) => st(`MH${i + 1}`));
     const { ex, wb } = await build(facts({ structures }));
     expect(ex.templateType).toBe('LONG'); // 40 > SHORT's 36 rows
-    expect(val(wb, 'MANHOLES (1)', 'B46')).toBe('MH36');
+    expect(val(wb, 'MANHOLES (1)', 'B46')).toBe('MH 36');
     for (const r of [47, 48, 49, 50]) {
       expect(val(wb, 'MANHOLES (1)', `B${r}`)).toBeNull();
       expect(val(wb, 'MANHOLES (1)', `C${r}`)).toBeNull();
     }
-    expect(val(wb, 'MANHOLES (2)', 'B11')).toBe('MH37');
+    expect(val(wb, 'MANHOLES (2)', 'B11')).toBe('MH 37');
     expect(ex.warnings.join(' ')).not.toMatch(/did not fit/);
   });
 
   it('warns (never silently drops) when even LONG is full', async () => {
     const structures = Array.from({ length: 110 }, (_, i) => st(`MH${i + 1}`));
     const { ex, wb } = await build(facts({ structures }));
-    expect(val(wb, 'MANHOLES (3)', 'B46')).toBe('MH108');
+    expect(val(wb, 'MANHOLES (3)', 'B46')).toBe('MH 108');
     expect(ex.warnings.some((w) => /2 of 110 structures did not fit the LONG template/.test(w))).toBe(true);
   });
 
   it('puts 41 sewer runs per LONG sheet (14..54), never row 55', async () => {
     const { ex, wb } = await build(facts({ sewers: Array.from({ length: 45 }, (_, i) => run(i + 1)) }));
     expect(ex.templateType).toBe('LONG');
-    expect(val(wb, 'SEWERS (1)', 'B54')).toBe('MH41-MH42');
+    expect(val(wb, 'SEWERS (1)', 'B54')).toBe('MH 41-MH 42');
     expect(val(wb, 'SEWERS (1)', 'B55')).toBeNull();
-    expect(val(wb, 'SEWERS (2)', 'B14')).toBe('MH42-MH43');
+    expect(val(wb, 'SEWERS (2)', 'B14')).toBe('MH 42-MH 43');
     // LONG has no template fee rows, so ours are appended after the runs
     expect(String(val(wb, 'SEWERS (2)', 'B18'))).toContain('VIDEO');
   });
@@ -178,7 +178,7 @@ describe('populateTemplate — row capacity', () => {
   it('SHORT run rows stop before the template fee rows (38 fits, 39 goes LONG)', async () => {
     const short = await build(facts({ sewers: Array.from({ length: 38 }, (_, i) => run(i + 1)) }));
     expect(short.ex.templateType).toBe('SHORT');
-    expect(val(short.wb, 'SEWERS (1)', 'B51')).toBe('MH38-MH39');
+    expect(val(short.wb, 'SEWERS (1)', 'B51')).toBe('MH 38-MH 39');
     expect(String(val(short.wb, 'SEWERS (1)', 'B52'))).toContain('VIDEO');
     const long = await build(facts({ sewers: Array.from({ length: 39 }, (_, i) => run(i + 1)) }));
     expect(long.ex.templateType).toBe('LONG');

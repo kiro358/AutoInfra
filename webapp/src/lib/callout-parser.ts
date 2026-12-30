@@ -34,6 +34,9 @@ export interface ParsedRun {
   existing: boolean;
   /** Only present (as `true`) when the callout marks the pipe insulated ("INS", "P.INS"). */
   insulated?: true;
+  /** PR72 SME property-line scope: "BY CITY OF …" work is municipal scope,
+   *  outside the property line — excluded from the takeoff, flagged. */
+  cityScope?: true;
 }
 export interface ParsedStructure {
   label: string;
@@ -158,6 +161,7 @@ function buildRun(line: string, length: number, rawDiameter: number): ParsedRun 
     slopePct,
     existing: EX_RE.test(line),
     insulated: INSULATED_RE.test(line) ? true : undefined,
+    cityScope: /\bBY\s+(?:THE\s+)?CITY\s+OF\b/i.test(line) ? true : undefined,
   };
 }
 
@@ -651,6 +655,21 @@ export function parseStructureLabel(line: string): ParsedStructure | null {
     return { label: chamber[2].toUpperCase(), kind: 'CHAMBER', diameterMm: null, existing: Boolean(chamber[1]) };
   }
 
+  // PR72: letter-id control manhole ("SAN CONTROL MH A", "CONTROL MHA") —
+  // STRUCT_RE ids are numeric, so Keele's sanitary control MH was missed.
+  const letterCtl = /\b(SAN(?:ITARY)?\s+)?(?:CONTROL|CTL)\s+MH\s*#?\s*([A-Z])\b/i.exec(line)
+    || /\b(SAN(?:ITARY)?\s+)(?:CONTROL|CTL)\s+MH([A-Z])\b/i.exec(line);
+  if (letterCtl) {
+    const bareDia = /(\d{3,4})\s*(?:mm)?\s*Ø/i.exec(line);
+    return {
+      label: `CTL MH ${letterCtl[2].toUpperCase()}`,
+      kind: 'MH',
+      diameterMm: bareDia && [900, 1200, 1500, 1800, 2400, 3000, 3600].includes(parseInt(bareDia[1], 10)) ? parseInt(bareDia[1], 10) : null,
+      existing: LEADING_EX_RE.test(line),
+      system: letterCtl[1] ? 'SAN' : undefined,
+    };
+  }
+
   // Iterate through all candidate structure matches and return the first one that passes validation.
   // This allows scanning past rejected candidates (e.g., JF model codes) to find genuine structures
   // in the same line (e.g., hyphenated JF ids in parentheses after the model code).
@@ -683,12 +702,24 @@ export function parseStructureLabel(line: string): ParsedStructure | null {
     // drawing, captured verbatim in group 3. Compound kinds label under their
     // canonical code ("CB/MH #1" -> "CBMH 1"), since that is what every other
     // dialect — and the estimator — calls the same structure.
+    // PR72 SME formatting: estimator writes spaced labels ("MH 8",
+    // "CBMH 6") and preserves the control qualifier ("CTL MH 11").
+    const prefixText = line.slice(0, (m.index ?? 0) + m[0].length);
+    const isControl = kind === 'MH' && /\b(?:CONTROL|CTL)\b/i.test(prefixText);
     const hadSpace = /\s/.test(m[3]);
-    const label = `${compound ? compound.code : m[2].toUpperCase()}${hadSpace ? ' ' : ''}${m[4].toUpperCase()}`;
+    const label = isControl
+      ? `CTL MH ${m[4].toUpperCase()}`
+      : `${compound ? compound.code : m[2].toUpperCase()}${hadSpace ? ' ' : ''}${m[4].toUpperCase()}`;
+    // Stated structure diameter: parenthesised "(1200Ø)" or bare "1200Ø"
+    // in the same callout (Keele dialect) — only real MH sizes count.
+    const bareDia = /(\d{3,4})\s*(?:mm)?\s*Ø/i.exec(line);
+    const statedDia = m[5] ? parseInt(m[5], 10)
+      : bareDia && [900, 1200, 1500, 1800, 2400, 3000, 3600].includes(parseInt(bareDia[1], 10))
+        ? parseInt(bareDia[1], 10) : null;
     return {
       label,
       kind,
-      diameterMm: m[5] ? parseInt(m[5], 10) : null,
+      diameterMm: statedDia,
       // Group 1 now carries proposed prefixes too ("NEW ", "PROP. "), so the
       // existing flag comes from the prefix TEXT, not its presence.
       existing: (m[1] ? /^EX/i.test(m[1]) : false) || LEADING_EX_RE.test(line),
@@ -788,6 +819,12 @@ const WM_MATERIAL_RE = /\b(PVC|HDPE|CONC|DICL|DI|CPP|CSP|(?:S?DR)[\s-]*\d{1,3})\
 
 export function parseWatermainCallout(line: string): ParsedWatermain | null {
   if (!WM_RE.test(line)) return null;
+  // PR72: specification prose mentioning a watermain ("FILL TO BE PLACED TO
+  // A MINIMUM OF 600mm ABOVE THE WATERMAIN", "19MM CRUSHER RUN ... WATERMAIN
+  // BEDDING SHALL BE") is not a pipe callout — census: 0 legit corpus WM
+  // evidence lines carry these words; admitting them cost Loretto -5.0 /
+  // Uxbridge -3.3 detF1 in the PR72 cached A/B.
+  if (/\bSHALL\b|\bBEDDING\b|\bCRUSHER\b|FILL TO BE|MINIMUM OF/i.test(line)) return null;
   let diameterMm: number;
   let lengthM: number | null;
   const dia = DIA_MM_RE.exec(line);
@@ -809,6 +846,9 @@ export function parseWatermainCallout(line: string): ParsedWatermain | null {
     lengthM = parseFloat(core[1]);
     diameterMm = parseInt(core[2], 10);
   }
+  // Smallest priced main is 50mm domestic (SME); 19/25mm lines are service
+  // connections / spec prose, not watermain rows.
+  if (diameterMm < 50) return null;
   const mat = WM_MATERIAL_RE.exec(line);
   const service = /\bHYD(?:RANT)?\s+LEAD\b/i.test(line) ? 'HYDRANT_LEAD' as const
     : /\bFIRE\b/i.test(line) ? 'FIRE' as const
@@ -867,4 +907,47 @@ export function parseSubdrainCallout(line: string): { length: number; diameterMm
   }
 
   return { length: 0, diameterMm: snapToPipeDiameter(parseInt(nearest[1], 10)), existing: EX_RE.test(line) };
+}
+
+/** PR72 SME #17: count every watermain fitting off the plan. Conservative
+ *  explicit-fitting grammar only (size + fitting noun, optional qty prefix);
+ *  existing fittings excluded. Assemblers dedupe by name taking max qty,
+ *  so tile overlap cannot multiply a fitting. */
+export interface ParsedWatermainSpecial {
+  name: string;
+  quantity: number;
+  kind: 'special' | 'valve';
+}
+export function parseWatermainSpecial(line: string): ParsedWatermainSpecial | null {
+  const t = line.trim();
+  if (t.length > 90 || EX_RE.test(t)) return null;
+  if (/\bSHALL\b|\bTYPICAL\b|\bDETAIL\b/i.test(t)) return null;
+  const qtyM = /^\s*(\d{1,2})\s*[x×]\s+/i.exec(t) || /\b(\d+)\s*[- ]?\s*(?:NO\.?|EA\.?)\b/i.exec(t);
+  const quantity = qtyM ? parseInt(qtyM[1], 10) : 1;
+  let m: RegExpExecArray | null;
+  if ((m = /(\d{2,4})\s*(?:mm)?\s*[x×*]\s*(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?(TEE|T\.S\.?|TAPPING SLEEVE)/i.exec(t))) {
+    return { name: `${m[1]}*${m[2]} ${/TEE/i.test(m[3]) ? 'TEE' : 'T.S.,T.V.,B.'}`, quantity, kind: 'special' };
+  }
+  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?(?:[x×*]\s*)?(90|45|22\.?5|11\.?25)\s*°?\s*BEND/i.exec(t))) {
+    return { name: `${m[1]}*${m[2]} BEND`, quantity, kind: 'special' };
+  }
+  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?TEE\b/i.exec(t))) {
+    return { name: `${m[1]} TEE`, quantity, kind: 'special' };
+  }
+  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?(?:ONE\s*LOCK|MEGALUG|RESTRAINT)/i.exec(t))) {
+    return { name: `${m[1]} One Locks`, quantity, kind: 'special' };
+  }
+  if (/\bTRACER\b/i.test(t) && !/WIRE\s*:/i.test(t)) {
+    return { name: 'TRACER', quantity, kind: 'special' };
+  }
+  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?(?:GV|GATE\s+VALVE|V&B|VALVE\s*&\s*BOX)\b/i.exec(t))) {
+    return { name: `${m[1]} mm`, quantity, kind: 'valve' };
+  }
+  if (/\bHYDRANT\b/i.test(t) && !/LEAD/i.test(t)) {
+    return { name: 'HYDRANT ASSEMBLY', quantity, kind: 'special' };
+  }
+  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?RISER\b/i.exec(t))) {
+    return { name: `${m[1]}mm RISER`, quantity, kind: 'special' };
+  }
+  return null;
 }

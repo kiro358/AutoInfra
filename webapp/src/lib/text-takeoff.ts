@@ -6,7 +6,7 @@
  */
 import { PageText, PositionedText } from './pdf-text';
 import {
-  parseRunCallout, parseStructureLabel, parseElevation, parseWatermainCallout,
+  parseRunCallout, parseStructureLabel, parseElevation, parseWatermainCallout, parseWatermainSpecial,
   isDanglingRunHead, isRunContinuation, isLengthOnlyRunHead, isDiameterBearingFragment,
   parseColFragJoin, parseSubdrainCallout, ParsedStructure,
   parseComponentStructures,
@@ -158,6 +158,8 @@ export function assembleTextTakeoff(
   const catchbasinSource = new Map<CatchbasinGroupFact['type'], FactSource>();
   const sewers: SewerFact[] = [];
   const watermain: WatermainFact[] = [];
+  const wmSpecials = new Map<string, number>();
+  const wmValves = new Map<string, number>();
 
   for (const page of pages) {
     // Schedule tables first: an endpoint-labelled schedule row is strictly better
@@ -181,11 +183,24 @@ export function assembleTextTakeoff(
     const elevations: { type: 'TG' | 'INV'; value: number; x: number; y: number }[] = [];
 
     for (const line of lines) {
+      const sp = parseWatermainSpecial(line.text);
+      if (sp) {
+        const map = sp.kind === 'valve' ? wmValves : wmSpecials;
+        map.set(sp.name, Math.max(map.get(sp.name) ?? 0, sp.quantity));
+      }
       const run = parseRunCallout(line.text);
       if (run) {
-        if (!run.existing) {
+        if (run.cityScope && !run.existing) {
+          const label = `${run.length}m-${run.diameterMm}mm${run.system === 'SAN' ? ' SAN' : run.system === 'STORM' ? ' STM' : ''}`;
+          withheld.push({
+            entity: label, field: 'scope', kind: 'withheld',
+            question: `Run "${line.text}" is marked BY CITY — municipal scope outside the property line (SME), excluded from this takeoff. Confirm the property-line segment (…-PL) length if part of it is ours.`,
+            defaultApplied: null,
+          });
+          warnings.push(`Scope: city-scope run excluded (property-line rule): "${line.text}"`);
+        } else if (!run.existing) {
           sewers.push({
-            runLabel: `${run.length}m-${run.diameterMm}mm${run.system === 'SAN' ? ' SAN' : run.system === 'STORM' ? ' STM' : ''}`,
+            runLabel: `${run.length}m-${run.diameterMm}mm${run.system === 'SAN' ? ' SAN' : run.system === 'STORM' ? ' STM' : ''}${run.insulated ? ' /INS.' : ''}`,
             isLineItem: false,
             length: run.length,
             pipeDiameter: run.diameterMm,
@@ -326,7 +341,8 @@ export function assembleTextTakeoff(
   const reconciled = reconcileTakeoff({
     projectName, jobNumber: '', date: '',
     structures, catchbasins, sewers, watermain,
-    watermainSpecials: [], watermainValves: [],
+    watermainSpecials: [...wmSpecials.entries()].map(([specialName, quantity]) => ({ specialName, quantity })),
+    watermainValves: [...wmValves.entries()].map(([valveSize, quantity]) => ({ valveSize, quantity })),
     confidence: 1, warnings, withheld,
   });
   const s11 = s11Disabled

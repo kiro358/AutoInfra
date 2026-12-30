@@ -47,3 +47,5 @@ Two surfaces, both keyed by job id:
 Kill switch: `DISABLE_DEBUG_BUNDLE` stops bundle creation/persistence
 (structured logs stay). The bundle contains drawing transcripts, so
 it is served only via the job-id surface, exactly like the workbook.
+
+<!-- redeploy trigger: PR78 observability live proof (deploy race across PR75/77/78 merges) -->

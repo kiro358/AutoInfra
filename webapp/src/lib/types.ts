@@ -691,6 +691,11 @@ export interface ProcessResponse {
   cost?: TakeoffFacts['cost'];
   /** ISO time the takeoff finished on the server. */
   processedAt?: string;
+  /** PR78 per-job debug bundle (observability.ts DebugBundle). Persisted
+   * as a separate debug.json blob; served via GET /api/jobs/[id]/debug.
+   * Absent when DISABLE_DEBUG_BUNDLE is set. Typed unknown here to avoid
+   * a types<->observability import cycle. */
+  debugBundle?: unknown;
   xlsxBase64: string;
   quoteBase64: string;
   status: string;

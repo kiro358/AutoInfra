@@ -15,6 +15,7 @@
  */
 import { randomUUID } from 'crypto';
 import { createJobPersistenceFromEnv } from './job-persistence';
+import { classifyFailure, errorFields, logEvent } from './observability';
 
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed';
 
@@ -31,6 +32,9 @@ export interface Job<R = unknown> {
   fileName: string;
   createdAt: number;
   updatedAt: number;
+  /** PR78: last sign of life (stage change / heartbeat tick). A running
+   * job whose lastProgressAt stops moving is the frozen-job signature. */
+  lastProgressAt?: number;
   error?: string;
   failureKind?: JobFailureKind;
   /** Machine-/operator-readable detail behind a failure. In particular, a
@@ -59,6 +63,7 @@ export interface JobView<R = unknown> {
   stage: JobStage;
   fileName: string;
   elapsedMs: number;
+  lastProgressAt?: number;
   error?: string;
   failureKind?: JobFailureKind;
   diagnostic?: string;
@@ -145,6 +150,7 @@ export class JobStore<R = unknown> {
       stage: job.stage,
       fileName: job.fileName,
       elapsedMs: job.updatedAt - job.createdAt,
+      lastProgressAt: job.lastProgressAt,
       error: job.error,
       failureKind: job.failureKind,
       diagnostic: job.diagnostic,
@@ -314,6 +320,7 @@ export class JobStore<R = unknown> {
       updatedAt: t,
     };
     this.jobs.set(job.id, job);
+    logEvent('INFO', 'job.created', { jobId: job.id, fileName });
     this.notify(job);
 
     let watchdogFired = false;
@@ -324,6 +331,8 @@ export class JobStore<R = unknown> {
       if (watchdogFired) return;
       job.stage = stage;
       job.updatedAt = this.now();
+      job.lastProgressAt = job.updatedAt;
+      logEvent('INFO', 'job.stage', { jobId: job.id, stage });
       this.notify(job);
     };
 
@@ -346,6 +355,20 @@ export class JobStore<R = unknown> {
           );
         }
         let timer: ReturnType<typeof setTimeout> | null = null;
+        // PR78 heartbeat: a running job proves liveness every minute and
+        // names its stage + time since last progress, so a frozen job is
+        // visible in logs while it is frozen, not only in post-mortem.
+        const heartbeatTimer = setInterval(() => {
+          if (job.status !== 'running') return;
+          const nowMs = this.now();
+          logEvent('INFO', 'job.heartbeat', {
+            jobId: job.id,
+            stage: job.stage,
+            elapsedMs: nowMs - job.createdAt,
+            sinceProgressMs: nowMs - (job.lastProgressAt ?? job.updatedAt),
+          });
+        }, 60_000);
+        (heartbeatTimer as { unref?: () => void }).unref?.();
         const watchdogPromise = watchdogMs
           ? new Promise<never>((_resolve, reject) => {
               timer = setTimeout(() => {
@@ -366,6 +389,10 @@ export class JobStore<R = unknown> {
             job.result = result;
             job.status = 'completed';
             setStage('done');
+            logEvent('INFO', 'job.completed', {
+              jobId: job.id,
+              elapsedMs: this.now() - job.createdAt,
+            });
           }
         } catch (err) {
           if (job.status === 'running') {
@@ -385,9 +412,17 @@ export class JobStore<R = unknown> {
             }
             this.notify(job);
           }
-          console.error(`[jobs] ${job.id} (${fileName}) failed:`, err);
+          logEvent('ERROR', 'job.failed', {
+            jobId: job.id,
+            fileName,
+            stage: job.stage,
+            failureKind: job.failureKind ?? classifyFailure(err),
+            elapsedMs: this.now() - job.createdAt,
+            ...errorFields(err),
+          });
         } finally {
           if (timer) clearTimeout(timer);
+          clearInterval(heartbeatTimer);
           // Release is tied to the race, not to the underlying work
           // promise. A hung promise therefore cannot retain the worker.
           this.release();

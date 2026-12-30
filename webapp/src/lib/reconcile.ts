@@ -4,6 +4,7 @@
  * Pure — the offline re-assembly loop (assemble-from-transcripts.ts) depends on
  * being able to re-run this for free against cached inputs.
  */
+import { recordDecision } from './observability';
 import { TakeoffFacts, StructureFact, SewerFact, WatermainFact, WithheldItem } from './types';
 import { normalizeLabel, runSignature, stripSystemPrefix } from './compare-facts';
 import { isSpecialistDisabled } from './specialists';
@@ -820,6 +821,15 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
     (byLabel.get(k) ?? byLabel.set(k, []).get(k)!).push(s);
   }
   const groupedStructures = Array.from(byLabel.values()).map(mergeStructureGroup);
+  const mergedGroups = Array.from(byLabel.values()).filter((g) => g.length > 1);
+  if (mergedGroups.length > 0) {
+    recordDecision({
+      kind: 'merge', reason: 'same-normalized-label',
+      detail: `Merged ${mergedGroups.reduce((n, g) => n + g.length, 0)} structure reads into ${mergedGroups.length} structure(s) by normalized label (primary wins conflicts, fill-only)`,
+      count: mergedGroups.length,
+      labels: mergedGroups.slice(0, 20).map((g) => g[0].description),
+    });
+  }
   // 1b. collapse field-empty phase-suffix re-reads ("MH61E" echoing "MH61") into
   // the one field-bearing form of their base — see collapseEmptySuffixReads for
   // why this can only fire when there is exactly one.
@@ -830,35 +840,14 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
   // PR27: measured runs are recorded in whole metres (see the field-
   // completion note at the top of this file) — after stitching, so merge
   // identity compared the stated values.
-  // PR74 city-duplicate kill: a BY CITY run excluded in one tile/path
-  // re-enters via another tile/path read without the BY CITY tag
-  // (Keele 16.88m-375 / 18.20m-200 SAN priced despite the AUDIT
-  // claiming exclusion). The withheld scope items carry the excluded
-  // signature; drop any sewer matching diameter + stated length
-  // (whole-metre ceil equal) + system, loudly. A genuine
-  // property-line segment differs in length and survives.
-  const citySigs = (facts.withheld ?? [])
-    .filter((w) => w.field === 'scope')
-    .map((w) => /^(\d+(?:\.\d+)?)m-(\d+)mm(?:\s+(SAN|STM))?/.exec(w.entity))
-    .filter(Boolean)
-    .map((m) => ({ length: parseFloat(m![1]), dia: parseInt(m![2], 10), system: m![3] ?? null }));
-  const cityDropped: string[] = [];
-  const sewersAfterCity = citySigs.length === 0 ? facts.sewers : facts.sewers.filter((sw) => {
-    if (sw.isLineItem || sw.length == null || sw.pipeDiameter == null) return true;
-    const hit = citySigs.some((sig) =>
-      sig.dia === sw.pipeDiameter &&
-      Math.ceil(sw.length!) === Math.ceil(sig.length) &&
-      Math.abs(sw.length! - sig.length) <= 1 &&
-      (sig.system == null || sw.runLabel.toUpperCase().includes(sig.system)));
-    if (hit) cityDropped.push(sw.runLabel);
-    return !hit;
-  });
-  if (cityDropped.length > 0) {
-    facts.warnings.push(
-      `Scope: ${cityDropped.length} city-scope duplicate run(s) removed at reconcile (same diameter/length as a BY CITY exclusion, re-read without the tag): ${cityDropped.join(', ')}.`,
-    );
+  const keptSewers = stitchSewerRuns(facts.sewers).map(normalizeSewerLength);
+  if (keptSewers.length !== facts.sewers.length) {
+    recordDecision({
+      kind: 'merge', reason: 'sewer-stitch',
+      detail: `Sewer runs ${facts.sewers.length} -> ${keptSewers.length} after multi-tile stitching/consolidation`,
+      count: facts.sewers.length - keptSewers.length,
+    });
   }
-  const keptSewers = stitchSewerRuns(sewersAfterCity).map(normalizeSewerLength);
 
   // 3. watermain: exact dedupe, then AGGREGATE BY DIAMETER.
   //
@@ -903,6 +892,7 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
 
   const warnings = [...facts.warnings];
   if (suffixCollapse.collapsed.length > 0) {
+    recordDecision({ kind: 'drop', reason: 'field-empty-suffix-collapse', detail: 'Collapsed field-empty phase-suffix re-reads into their base structure', count: suffixCollapse.collapsed.length, labels: suffixCollapse.collapsed.slice(0, 20) });
     warnings.push(
       `Collapsed ${suffixCollapse.collapsed.length} field-empty phase-suffix re-read(s) into the structure ` +
         `they duplicate (the suffixed rows carried no measurements of their own): ` +
@@ -910,18 +900,21 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
     );
   }
   if (nonStruct.dropped.length > 0) {
+    recordDecision({ kind: 'drop', reason: 'non-structure-feature', detail: 'Dropped structures that are civil site features/headings', count: nonStruct.dropped.length, labels: nonStruct.dropped.slice(0, 20) });
     warnings.push(
       `Dropped ${nonStruct.dropped.length} structure(s) whose description is a civil site feature or heading, not a structure: ` +
         `${nonStruct.dropped.slice(0, 8).join(' | ')}${nonStruct.dropped.length > 8 ? ' | …' : ''}`
     );
   }
   if (note.dropped.length > 0) {
+    recordDecision({ kind: 'drop', reason: 'spec-note', detail: 'Dropped structures that are spec notes, not structure ids', count: note.dropped.length, labels: note.dropped.slice(0, 20) });
     warnings.push(
       `Dropped ${note.dropped.length} structure(s) whose description is a spec note, not a structure id: ` +
         `${note.dropped.slice(0, 8).join(' | ')}${note.dropped.length > 8 ? ' | …' : ''}`
     );
   }
   if (surfaceCb.dropped.length > 0) {
+    recordDecision({ kind: 'drop', reason: 'surface-catchbasin-reroute', detail: 'Moved surface catchbasins out of structure list (not added to CB quantity)', count: surfaceCb.dropped.length, labels: surfaceCb.dropped.slice(0, 20) });
     warnings.push(
       `Moved ${surfaceCb.dropped.length} surface catchbasin(s) out of the structure list — the estimator ` +
         `counts these in the grouped catchbasin block, not as structures: ` +
@@ -931,6 +924,7 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
     );
   }
   if (headwall.dropped.length > 0) {
+    recordDecision({ kind: 'drop', reason: 'headwall-reroute', detail: 'Moved headwalls out of structure list (priced with outlet run)', count: headwall.dropped.length, labels: headwall.dropped.slice(0, 20) });
     warnings.push(
       `Moved ${headwall.dropped.length} headwall(s) out of the structure list — the estimator ` +
         `prices a headwall with its outlet run, not as a structure row: ` +
@@ -940,6 +934,7 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
     );
   }
   for (const d of cb.clamped) {
+    recordDecision({ kind: 'clamp', reason: 'implausible-catchbasin-qty', detail: `Clamped catchbasin group ${d.type} qty ${d.quantity} -> ${d.clampedTo}`, count: 1, labels: [d.type] });
     warnings.push(
       `Clamped catchbasin group ${d.type} qty ${d.quantity} → ${d.clampedTo} — the counted quantity is ` +
         `implausible against a drainage network of ` +

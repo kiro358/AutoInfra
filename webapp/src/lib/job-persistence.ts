@@ -59,6 +59,8 @@ export interface PersistedJobRecord {
   error?: string;
   failureKind?: JobFailureKind;
   diagnostic?: string;
+  /** PR78 heartbeat: last sign of life at persist time. */
+  lastProgressAt?: number;
   /** True when result.json (+ any blobs) were written for a completed job. */
   hasResult: boolean;
   /** Blob file names under jobs/<id>/ that the result codec split out. */
@@ -149,6 +151,7 @@ export function identityResultCodec<R>(): ResultCodec<R> {
 
 export const WORKBOOK_BLOB = 'workbook.xlsx';
 export const QUOTE_BLOB = 'quote.docx';
+export const DEBUG_BLOB = 'debug.json';
 const XLSX_CONTENT_TYPE =
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const DOCX_CONTENT_TYPE =
@@ -156,21 +159,29 @@ const DOCX_CONTENT_TYPE =
 
 export const processResponseCodec: ResultCodec<ProcessResponse> = {
   split(result) {
-    const { xlsxBase64, quoteBase64, ...rest } = result;
+    const { xlsxBase64, quoteBase64, debugBundle, ...rest } = result;
     return {
       json: rest,
       blobs: {
         [WORKBOOK_BLOB]: { body: Buffer.from(xlsxBase64, 'base64'), contentType: XLSX_CONTENT_TYPE },
         [QUOTE_BLOB]: { body: Buffer.from(quoteBase64, 'base64'), contentType: DOCX_CONTENT_TYPE },
+        // PR78: debug bundle rides the same jobs/<id>/ prefix + 7-day
+        // lifecycle as the workbook. Absent when the kill switch is set.
+        ...(debugBundle !== undefined
+          ? { [DEBUG_BLOB]: { body: Buffer.from(JSON.stringify(debugBundle)), contentType: 'application/json' } }
+          : {}),
       },
     };
   },
   join(json, blobs) {
-    const rest = json as Omit<ProcessResponse, 'xlsxBase64' | 'quoteBase64'>;
+    const rest = json as Omit<ProcessResponse, 'xlsxBase64' | 'quoteBase64' | 'debugBundle'>;
     return {
       ...rest,
       xlsxBase64: blobs[WORKBOOK_BLOB].toString('base64'),
       quoteBase64: blobs[QUOTE_BLOB].toString('base64'),
+      ...(blobs[DEBUG_BLOB]
+        ? { debugBundle: JSON.parse(blobs[DEBUG_BLOB].toString('utf8')) }
+        : {}),
     };
   },
 };
@@ -263,6 +274,7 @@ export class JobPersistence<R = unknown> implements JobPersistencePort<R> {
       error: job.error,
       failureKind: job.failureKind,
       diagnostic: job.diagnostic,
+      lastProgressAt: job.lastProgressAt,
       result: job.result,
     };
     const prev = this.chains.get(snapshot.id) ?? Promise.resolve();
@@ -326,6 +338,7 @@ export class JobPersistence<R = unknown> implements JobPersistencePort<R> {
       error: job.error,
       failureKind: job.failureKind,
       diagnostic: job.diagnostic,
+      lastProgressAt: job.lastProgressAt,
       hasResult: job.status === 'completed' && job.result !== undefined,
       resultBlobs,
     };
@@ -359,6 +372,7 @@ export class JobPersistence<R = unknown> implements JobPersistencePort<R> {
       error: record.error,
       failureKind: record.failureKind,
       diagnostic: record.diagnostic,
+      lastProgressAt: record.lastProgressAt,
     };
     if (record.status === 'completed') {
       if (!record.hasResult) {

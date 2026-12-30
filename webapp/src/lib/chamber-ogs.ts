@@ -168,6 +168,14 @@ export function detectChamberLine(
     const label = `${m[1].toUpperCase()} CHAMBER ${m[2].toUpperCase()}`;
     return { candidate: { ...base, label, model: label, shape: 'C', structureType: 'CHAMBER', signals: ['numbered-valve-chamber'] } };
   }
+  // PR74: unnumbered whole-line valve/meter chamber (Keele desired
+  // "VALVE CHAMBER", -$13,544 when missed). Whole-line anchoring is
+  // the guard, same as bare BFP below; numbered form above wins first.
+  m = /^\s*(?:PROP(?:OSED)?\.?\s+)?(VALVE|METER|SAMPLING|MAINTENANCE)\s+CHAMBER\s*$/i.exec(raw);
+  if (m) {
+    const label = `${m[1].toUpperCase()} CHAMBER`;
+    return { candidate: { ...base, label, model: label, shape: 'C', structureType: 'CHAMBER', signals: ['unnumbered-valve-chamber'] } };
+  }
   if (/^\s*(?:PROP(?:OSED)?\.?\s+)?BFP\s*$/i.test(raw)
     || /^\s*(?:PROP(?:OSED)?\.?\s+)?BACKFLOW\s+PREVENTER\s*$/i.test(raw)) {
     return { candidate: { ...base, label: 'BFP', model: 'BFP', shape: 'C', structureType: 'CHAMBER', signals: ['bfp-label'] } };
@@ -326,8 +334,28 @@ export function applyChamberOgs(
     }
   }
 
+  // PR74: suspect mentions are named in AUDIT, not just counted —
+  // a missing BFP/valve/2400-class row must be visible as a question,
+  // never a silent absence (PR73). Deduped, capped.
+  const suspectSeen = new Set<string>();
+  let suspectQuestions = 0;
+  for (const suspect of suspects) {
+    const key = normalizeLabel(suspect.evidence);
+    if (!key || suspectSeen.has(key) || suspectQuestions >= 8) continue;
+    suspectSeen.add(key);
+    if (withheld.some((w) => w.entity === suspect.evidence && w.field === 'forming')) continue;
+    withheld.push({
+      entity: suspect.evidence,
+      field: 'forming',
+      kind: 'withheld',
+      question: `Chamber/OGS mention "${suspect.evidence}" was NOT formed as a structure row (${suspect.reason}). Verify against the plan — if it is a priced structure/chamber, add it by hand.`,
+      defaultApplied: null,
+    });
+    suspectQuestions++;
+  }
+
   const fired = formed + enriched;
-  if (fired === 0 && questions === 0 && suspects.length === 0 && budgetRefused === 0) {
+  if (fired === 0 && questions === 0 && suspectQuestions === 0 && budgetRefused === 0) {
     return { facts, firing: null };
   }
   return {

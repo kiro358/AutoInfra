@@ -4,6 +4,7 @@ import { ExtractionResult, GlobalParams, WithheldItem } from './types';
 import { DEFAULT_PARAMS, TEMPLATE_LAYOUT, RowBlock, blockCapacity } from './constants';
 import { standardFeeKind } from './costing-rules';
 import { classifySystems, groupBySystem, SystemClassification } from './system-classification';
+import { recalculateWorkbook } from './formula-evaluator';
 
 import fs from 'fs';
 
@@ -66,6 +67,24 @@ export async function populateTemplate(
   fillSewers(workbook, extraction, params, layout, classification);
   fillWatermain(workbook, extraction, params, layout);
   addAuditSheet(workbook, extraction, { unspecifiedStructures, unspecifiedRuns });
+
+  // PR74 money fix 1: write TRUE cached values. fullCalcOnLoad alone
+  // left preview/Google/LibreOffice-default views showing the
+  // template's stale cache ($18,150 summary on Keele, PR73). Evaluate
+  // every formula server-side and store {formula, result}; the
+  // formula stays live for Excel edits. Evaluator errors are loud.
+  const recalc = recalculateWorkbook(workbook);
+  // Blank/heading template rows legitimately evaluate to #N/A in
+  // Excel too; only summary-sheet errors mean the headline total is
+  // broken — those are loud. (PR74 Keele validation: cached summary
+  // $140,076 == LibreOffice forced recalc, PR73.)
+  const summaryErrors = recalc.errorCells.filter((c) => c.startsWith('SUMMARY'));
+  if (summaryErrors.length > 0) {
+    extraction.warnings.push(
+      `Pricing check: summary total evaluates to an Excel error (${summaryErrors.join(', ')}) — ` +
+      'the headline total is NOT reliable until the error rows are fixed.',
+    );
+  }
 
   // Write to buffer
   const buffer = await workbook.xlsx.writeBuffer();
@@ -182,7 +201,7 @@ function addAuditSheet(
     ph.value = 'PRICING CHECK — read before relying on totals';
     ph.font = { bold: true, size: 11 };
     ws.getCell(`A${row++}`).value =
-      'Workbook formulas recalculate on open. Any section named below is NOT fully priced — its total understates the job until the blank prices/lengths are entered.';
+      'Totals below are calculated server-side and stored in the file (formulas stay live in Excel). Any section named below is NOT fully priced — its total understates the job until the blank prices/lengths are entered.';
     const unpriced: string[] = [];
     const chamberRows = extraction.manholes.filter((m) => m.structureType === 'CHAMBER' || m.structureType === 'OGS');
     if (chamberRows.length > 0) unpriced.push(`MANHOLES: ${chamberRows.length} chamber/OGS row(s) blank-price (supplier price required): ${chamberRows.map((m) => m.description).join(', ')}`);
@@ -190,10 +209,22 @@ function addAuditSheet(
     if (noDepth.length > 0) unpriced.push(`MANHOLES: ${noDepth.length} structure(s) with no depth — precast not priced: ${noDepth.map((m) => m.description).join(', ')}`);
     const blankWm = extraction.watermain.filter((w) => !(w.length > 0));
     if (blankWm.length > 0) unpriced.push(`WATERMAIN: ${blankWm.length} run(s) with blank length — not priced: ${blankWm.map((w) => w.sizeAndType).join(', ')}`);
-    if (extraction.watermain.length > 0 && extraction.watermainSpecials.length === 0 && extraction.watermainValves.length === 0) {
-      unpriced.push('WATERMAIN: no specials/valves were captured — fittings (tees/bends/valves/One Locks/tracer) are NOT in the total; count them off the plan (SME: count every fitting).');
+    // PR74: flag each missing fitting family separately — one captured
+    // hydrant assembly must not suppress the specials warning (PR73).
+    if (extraction.watermain.length > 0) {
+      const spNames = extraction.watermainSpecials.map((sp) => sp.specialName.toUpperCase());
+      const missing: string[] = [];
+      if (!spNames.some((n) => /TEE|BEND|REDUCER|CAP|COUPLING/.test(n))) missing.push('tees/bends');
+      if (extraction.watermainValves.length === 0) missing.push('valves');
+      if (!spNames.some((n) => /ONE LOCK/.test(n))) missing.push('One Locks/restraints');
+      if (!spNames.some((n) => /TRACER/.test(n))) missing.push('tracer wire');
+      if (!spNames.some((n) => /RISER/.test(n))) missing.push('risers');
+      if (!spNames.some((n) => /HYDRANT/.test(n))) missing.push('hydrant assemblies (count only)');
+      if (missing.length > 0) {
+        unpriced.push(`WATERMAIN: no ${missing.join(', ')} captured — those fittings are NOT in the total; count them off the plan (SME: count every fitting).`);
+      }
     }
-    if (unpriced.length === 0) ws.getCell(`A${row++}`).value = 'All sections carry prices/lengths; totals calculate on open.';
+    if (unpriced.length === 0) ws.getCell(`A${row++}`).value = 'All sections carry prices/lengths; totals are calculated and stored in the file.';
     for (const u of unpriced) {
       ws.getCell(`A${row++}`).value = `⚠ NOT FULLY PRICED — ${u}`;
       extraction.warnings.push(`Pricing check: ${u}`);
@@ -398,12 +429,17 @@ function fillManholes(
 
     setCellValue(sheet, 'F3', params.manholes.truckingPerCM);
     setCellValue(sheet, 'F4', params.manholes.concretePerCM);
-    // F5 is "%DISCOUNT", and the two templates read it differently: LONG's precast formula
-    // is *(100-F$5)/100 (F5 = 40 means 40%), SHORT's is *(1-F$5) (F5 = 0.35). Writing the
-    // fraction into LONG made the discount 0.35% instead of 35%. Follow the template.
+    // F5 is "%DISCOUNT". PR74 census: the estimator's desired sheets write
+    // it in percent points in the LONG template (Keele F5 = 0.4 with
+    // formula (100-F5)/100 -> factor 0.996; corpus LONG sheets 45) while
+    // SHORT's formula is (1-F5). params.manholes.discount is in percent
+    // points as written on the desired sheet (0.4 = 0.4%); write each
+    // template's own convention so the EFFECTIVE factor is identical:
+    // LONG gets 0.4, SHORT gets 0.004. (PR72 wrote 0.4 into SHORT,
+    // silently scaling every precast material to 60% — PR73.)
     const percent = discountIsPercent(sheet);
     const d = params.manholes.discount;
-    setCellValue(sheet, 'F5', percent ? (d <= 1 ? d * 100 : d) : (d > 1 ? d / 100 : d));
+    setCellValue(sheet, 'F5', percent ? d : d / 100);
     // SHORT's catchbasin factor L6 is written in the percent convention while its own
     // precast column uses the fraction one, so catchbasins got ~0.35% off, not 35%.
     const l6 = sheet.getCell('L6');

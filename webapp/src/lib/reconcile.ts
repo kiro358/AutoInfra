@@ -840,12 +840,39 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
   // PR27: measured runs are recorded in whole metres (see the field-
   // completion note at the top of this file) — after stitching, so merge
   // identity compared the stated values.
-  const keptSewers = stitchSewerRuns(facts.sewers).map(normalizeSewerLength);
-  if (keptSewers.length !== facts.sewers.length) {
+  // PR74 city-duplicate kill (restored PR79: PR78 rebase clobbered it,
+  // which failed CI verify and stalled deploys): a BY CITY run excluded
+  // in one tile/path re-enters via another read without the tag. The
+  // withheld scope items carry the excluded signature; drop any sewer
+  // matching diameter + stated length + system, loudly.
+  const citySigs = (facts.withheld ?? [])
+    .filter((w) => w.field === 'scope')
+    .map((w) => /^(\d+(?:\.\d+)?)m-(\d+)mm(?:\s+(SAN|STM))?/.exec(w.entity))
+    .filter(Boolean)
+    .map((m) => ({ length: parseFloat(m![1]), dia: parseInt(m![2], 10), system: m![3] ?? null }));
+  const cityDropped: string[] = [];
+  const sewersAfterCity = citySigs.length === 0 ? facts.sewers : facts.sewers.filter((sw) => {
+    if (sw.isLineItem || sw.length == null || sw.pipeDiameter == null) return true;
+    const hit = citySigs.some((sig) =>
+      sig.dia === sw.pipeDiameter &&
+      Math.ceil(sw.length!) === Math.ceil(sig.length) &&
+      Math.abs(sw.length! - sig.length) <= 1 &&
+      (sig.system == null || sw.runLabel.toUpperCase().includes(sig.system)));
+    if (hit) cityDropped.push(sw.runLabel);
+    return !hit;
+  });
+  if (cityDropped.length > 0) {
+    facts.warnings.push(
+      `Scope: ${cityDropped.length} city-scope duplicate run(s) removed at reconcile (same diameter/length as a BY CITY exclusion, re-read without the tag): ${cityDropped.join(', ')}.`,
+    );
+    recordDecision({ kind: 'drop', reason: 'city-scope-duplicate', detail: 'Dropped sewer re-reads matching a BY CITY exclusion signature', count: cityDropped.length, labels: cityDropped.slice(0, 20) });
+  }
+  const keptSewers = stitchSewerRuns(sewersAfterCity).map(normalizeSewerLength);
+  if (keptSewers.length !== sewersAfterCity.length) {
     recordDecision({
       kind: 'merge', reason: 'sewer-stitch',
-      detail: `Sewer runs ${facts.sewers.length} -> ${keptSewers.length} after multi-tile stitching/consolidation`,
-      count: facts.sewers.length - keptSewers.length,
+      detail: `Sewer runs ${sewersAfterCity.length} -> ${keptSewers.length} after multi-tile stitching/consolidation`,
+      count: sewersAfterCity.length - keptSewers.length,
     });
   }
 

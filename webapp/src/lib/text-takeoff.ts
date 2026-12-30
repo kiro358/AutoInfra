@@ -190,7 +190,14 @@ export function assembleTextTakeoff(
       }
       const run = parseRunCallout(line.text);
       if (run) {
-        if (run.cityScope && !run.existing) {
+        if ((run.rawDiameterMm ?? run.diameterMm) < 100 && !run.existing) {
+          withheld.push({
+            entity: `${run.length}m-${run.rawDiameterMm}mm`, field: 'diameter', kind: 'withheld',
+            question: `Run "${line.text}" states ${run.rawDiameterMm}mm — below sewer pipe sizes, not formed as a sewer run (verify: service/drain?).`,
+            defaultApplied: null,
+          });
+          warnings.push(`Scope: sub-100mm run not formed as sewer: "${line.text}"`);
+        } else if (run.cityScope && !run.existing) {
           const label = `${run.length}m-${run.diameterMm}mm${run.system === 'SAN' ? ' SAN' : run.system === 'STORM' ? ' STM' : ''}`;
           withheld.push({
             entity: label, field: 'scope', kind: 'withheld',

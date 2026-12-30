@@ -476,7 +476,13 @@ export async function probeModelAvailability(args: {
  * verbatim, so the mapping has to happen here, not in the SDK.
  */
 export function usesThinkingLevels(model: string): boolean {
-  const m = /^gemini-(\d+)(?:\.|-)/.exec(model.trim());
+  const id = model.trim().toLowerCase();
+  // PR80: the named Gemini 4-family ids carry no version digit —
+  // gemini-helium fell through to thinkingBudget and every call 400'd
+  // ("Thinking budget is not supported for this model") in the
+  // 2026-12-30 model A/B. Named-family ids steer by level like 3.x+.
+  if (/^gemini-(?:\d+-)?(helium|hydrogen|neon|carbon|argon|titanium)\b/.test(id)) return true;
+  const m = /^gemini-(\d+)(?:\.|-)/.exec(id);
   return m !== null && Number(m[1]) >= 3;
 }
 
@@ -497,7 +503,15 @@ export type RoleThinkingConfig = { thinkingBudget: number } | { thinkingLevel: T
  */
 export function thinkingConfigFor(model: string, budget: number): RoleThinkingConfig {
   if (!usesThinkingLevels(model)) return { thinkingBudget: budget };
-  if (budget <= 0) return { thinkingLevel: ThinkingLevel.MINIMAL };
+  if (budget <= 0) {
+    // PR80: MINIMAL is unsupported on gemini-4-neon (A/B probe) and
+    // unverified on the other named-family ids — floor them at LOW
+    // rather than risk a 400 on a no-thinking role.
+    if (/^gemini-(?:\d+-)?(helium|hydrogen|neon|carbon|argon|titanium)\b/i.test(model.trim())) {
+      return { thinkingLevel: ThinkingLevel.LOW };
+    }
+    return { thinkingLevel: ThinkingLevel.MINIMAL };
+  }
   if (budget <= 1024) return { thinkingLevel: ThinkingLevel.LOW };
   if (budget <= 8192) return { thinkingLevel: ThinkingLevel.MEDIUM };
   return { thinkingLevel: ThinkingLevel.HIGH };

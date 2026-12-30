@@ -55,7 +55,8 @@ export type SpecialistId =
   | 'S4-col-frag'
   | 'dense-raster-tiling'
   | 'S11-chamber-ogs'
-  | 'S12-wm-geometry';
+  | 'S12-wm-geometry'
+  | 'S13-raster-hydrogen';
 
 export interface SpecialistEntry {
   id: SpecialistId;
@@ -258,6 +259,19 @@ export const SPECIALIST_REGISTRY: SpecialistEntry[] = [
       'rounded up, provenance-labelled in AUDIT; stated length always beats derived. Specials from ' +
       'the same pass cross-checked against route bends; disagreement flags, never invents.',
     killSwitchEnv: 'DISABLE_WM_GEOMETRY',
+    killSwitchKind: 'disable-when-set',
+  },
+  {
+    id: 'S13-raster-hydrogen',
+    name: 'Raster-class transcription routing (Hydrogen)',
+    families: ['transcription-routing'],
+    origin: 'PR 80 — 2026-12-30 model A/B: Gerrard lite 33.0 -> Hydrogen 68.7 detF1; vector subjects neutral/negative',
+    detector:
+      '>=25% of located final pages carry zero text-layer characters (Gerrard 3/7; Ultimate/' +
+      'Stevenson/Holiday/Uxbridge 0), decided after the locator and before transcription. ' +
+      'Transcription/single/watermain roles run gemini-4-hydrogen @ us for the job; env model ' +
+      'overrides win; job-start probe + NOT_FOUND fallback to lite, loud-logged.',
+    killSwitchEnv: 'DISABLE_RASTER_HYDROGEN',
     killSwitchKind: 'disable-when-set',
   },
 ];

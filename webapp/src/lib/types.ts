@@ -515,6 +515,19 @@ export interface ExtractionDiagnostics {
    *  observe its activity — transcript assembly always reports its
    *  three; routing specialists are listed when they fired. */
   specialists?: Record<string, SpecialistFiring>;
+  /** PR80 S13: raster-class model routing decision for this job —
+   *  recorded whether or not it routed, so the threshold can be
+   *  revalidated against incoming subjects. Absent only when the run
+   *  never reached the routing decision. */
+  modelRouting?: {
+    routed: boolean;
+    model: string;
+    reason: string;
+    zeroTextPages: number[];
+    zeroTextFraction: number;
+    /** Effective transcription-family models for the job. */
+    roleModels: { transcription: string; single: string; watermain: string };
+  };
 }
 
 /** One specialist's firing record for a run (PR47 Phase 1). */

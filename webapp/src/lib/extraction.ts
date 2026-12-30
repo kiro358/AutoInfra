@@ -15,6 +15,7 @@ import {
 import { buildExtractionDiagnostics, buildFactProvenance, stampFactProvenance, deriveRenderedPerPage, entityCountsByKind, tileDiagnosticsWarnings } from './diagnostics';
 import { classifyPages, type PageSignalInput } from './page-classifier';
 import { isSpecialistDisabled } from './specialists';
+import { decideRasterRouting, jobModelsForRouting, RASTER_ROUTE_LOCATION, type RasterRoutingDecision } from './raster-routing';
 import type { ExtractionModeId } from './extraction-modes';
 import { PIPE_DIAMETERS } from './constants';
 import { snapToPipeDiameter, normalizeSlope } from './geometry';
@@ -1402,6 +1403,13 @@ async function extractFromPDFInner(
   // then runs on FALLBACK_MODEL and attachDiagnostics records the trip on
   // the facts (warning + diagnostics) at every return path.
   const modelFallback = createModelFallbackState(FALLBACK_MODEL);
+  // PR80 S13: raster-class routing state. jobModels starts as the
+  // configured role models; after the locator settles the final pages,
+  // a raster-class decision swaps the transcription family to Hydrogen
+  // for this job only (see raster-routing.ts). Every transcription-
+  // family call site reads jobModels, never ROLE_MODELS directly.
+  let jobModels: Record<ModelRole, string> = { ...ROLE_MODELS };
+  let rasterRouting: RasterRoutingDecision | null = null;
   // Job-start availability probe (PR40): one minimal call per distinct
   // configured (model, location) pair, BEFORE the first real model call.
   // An unavailable primary trips the PR34 fallback right here (recorded
@@ -1572,6 +1580,80 @@ async function extractFromPDFInner(
         } catch (e: any) {
           console.warn(`      [extraction.ts] Image-only locator skipped (${e.message}); keeping the located set.`);
         }
+      }
+    }
+
+    // PR80 S13 raster routing: with the located set final (locator +
+    // union + image-only admissions), measure zero-text fraction over
+    // the final pages and route raster-class jobs' transcription
+    // family to Hydrogen BEFORE any transcription call. Fail-closed:
+    // any measurement failure leaves lite in place. Vector mode never
+    // transcribes, so it never routes.
+    if (extractionMode !== 'vector' && locatorIndex) {
+      try {
+        const locatedPages = Array.from(new Set([
+          ...locatorIndex.manholePages, ...locatorIndex.sewerPages, ...locatorIndex.watermainPages,
+        ])).sort((a, b) => a - b);
+        const knownTexts = new Map((unionPageTexts ?? []).map((pt) => [pt.page, pt]));
+        const missingPages = locatedPages.filter((pg) => !knownTexts.has(pg));
+        if (missingPages.length > 0) {
+          for (const pt of await extractPageText(pdfBuffer, missingPages)) knownTexts.set(pt.page, pt);
+        }
+        rasterRouting = decideRasterRouting(locatedPages.map((pg) => {
+          const pt = knownTexts.get(pg);
+          return { page: pg, textChars: pt ? pt.items.reduce((a, i) => a + i.text.length, 0) : null };
+        }));
+        if (rasterRouting.routed) {
+          jobModels = jobModelsForRouting(ROLE_MODELS, rasterRouting);
+          // NOT_FOUND fallback for a routed job is the configured lite
+          // model, not the 3.1 fallback: Hydrogen unavailable must
+          // degrade to exactly today's pipeline, loud-logged.
+          if (ROLE_MODELS.transcription !== rasterRouting.model) {
+            modelFallback.fallbackModel = ROLE_MODELS.transcription;
+          }
+          console.log(
+            `      [extraction.ts] S13 raster routing: ${rasterRouting.zeroTextPages.length}/${locatedPages.length} located page(s) zero-text ` +
+            `(${(rasterRouting.zeroTextFraction * 100).toFixed(0)}%) — transcription family on ${rasterRouting.model} @ ${RASTER_ROUTE_LOCATION} for this job.`
+          );
+          logEvent('INFO', 'model.raster_routed', {
+            model: rasterRouting.model,
+            zeroTextPages: rasterRouting.zeroTextPages,
+            zeroTextFraction: rasterRouting.zeroTextFraction,
+            finalPages: locatedPages,
+          });
+          recordDecision({
+            kind: 'routing', reason: 'raster-class',
+            detail: `${rasterRouting.zeroTextPages.length}/${locatedPages.length} located pages zero-text; transcription/single/watermain on ${rasterRouting.model}`,
+            count: rasterRouting.zeroTextPages.length, labels: rasterRouting.zeroTextPages.map((pg) => `p${pg}`),
+          });
+          // Probe Hydrogen before the first real call (PR40 pattern):
+          // unavailable trips both families to lite up front.
+          if (!isModelProbeDisabled()) {
+            try {
+              await probeGenerateContent(rasterRouting.model, RASTER_ROUTE_LOCATION);
+            } catch (e: any) {
+              const fbT = tripModelFallback(modelFallback, 'transcription', rasterRouting.model, e, 'probe');
+              const fbW = jobModels.watermain === rasterRouting.model
+                ? tripModelFallback(modelFallback, 'watermain', rasterRouting.model, e, 'probe') : null;
+              if (fbT || fbW) {
+                console.warn(`      [extraction.ts] S13 probe: ${rasterRouting.model} unavailable (${e.message}) — routed job falls back to ${modelFallback.fallbackModel} from the first call.`);
+                logEvent('WARNING', 'model.fallback_tripped', { source: 'probe', trips: modelFallback.trips });
+                for (const t of modelFallback.trips) recordDecision({ kind: 'fallback', reason: 'model-not-found', detail: `Probe: ${t.role} ${t.from} unavailable, fell back to ${t.to}` });
+              } else {
+                console.warn(`      [extraction.ts] S13 probe: ${rasterRouting.model} errored (${e.message}) — not an availability verdict; proceeding routed.`);
+              }
+            }
+          }
+        } else {
+          recordDecision({
+            kind: 'routing', reason: rasterRouting.reason,
+            detail: `${rasterRouting.zeroTextPages.length}/${locatedPages.length} located pages zero-text; transcription family stays on ${ROLE_MODELS.transcription}`,
+          });
+        }
+      } catch (e: any) {
+        console.warn(`      [extraction.ts] S13 raster routing check failed (${e.message}); staying on configured models.`);
+        rasterRouting = null;
+        jobModels = { ...ROLE_MODELS };
       }
     }
 
@@ -1845,6 +1927,14 @@ async function extractFromPDFInner(
       if (classificationInput?.specialistFirings) {
         Object.assign(specialists, classificationInput.specialistFirings);
       }
+      // PR80 S13: raster routing firing (routed jobs only; the full
+      // decision incl. unrouted jobs rides diagnostics.modelRouting).
+      if (rasterRouting?.routed) {
+        specialists['S13-raster-hydrogen'] = {
+          fired: rasterRouting.zeroTextPages.length,
+          pages: rasterRouting.zeroTextPages,
+        };
+      }
       // PR66: stamp the boosted render DPI onto the pages it fired on,
       // so the per-page record (and the AUDIT sheet built from it)
       // shows the scale each page was actually read at.
@@ -1870,6 +1960,18 @@ async function extractFromPDFInner(
         classification,
         provenance,
         specialists: Object.keys(specialists).length > 0 ? specialists : undefined,
+        modelRouting: rasterRouting ? {
+          routed: rasterRouting.routed,
+          model: rasterRouting.model,
+          reason: rasterRouting.reason,
+          zeroTextPages: rasterRouting.zeroTextPages,
+          zeroTextFraction: rasterRouting.zeroTextFraction,
+          roleModels: {
+            transcription: jobModels.transcription,
+            single: jobModels.single,
+            watermain: jobModels.watermain,
+          },
+        } : undefined,
       });
       return facts;
     };
@@ -1974,7 +2076,7 @@ async function extractFromPDFInner(
         batch: any[], tileOffset: number, cacheKey: string, label: string
       ): Promise<any> => {
         const prompt = getTranscriptionPrompt(batch.length, tileOffset);
-        const configured = ROLE_MODELS.transcription;
+        const configured = jobModels.transcription;
 
         // One transcription call on ONE model. The model, its thinking
         // config and the telemetry bucket all follow the model actually
@@ -1994,9 +2096,7 @@ async function extractFromPDFInner(
                   temperature: Number(process.env.EXTRACTION_TEMPERATURE || '0'),
                   responseMimeType: 'application/json',
                   maxOutputTokens: MAX_OUTPUT_TOKENS,
-                  thinkingConfig: model === configured
-                    ? ROLE_THINKING.transcription
-                    : roleThinkingConfig('transcription', model, THINKING_BUDGET),
+                  thinkingConfig: roleThinkingConfig('transcription', model, THINKING_BUDGET),
                 },
               });
               let acc = '', usage: any = null, finishReason: string | null = null;
@@ -2247,6 +2347,7 @@ async function extractFromPDFInner(
             cost,
             batchConcurrency: BATCH_CONCURRENCY,
             modelFallback,
+            model: jobModels.watermain,
           });
           facts = reconcileTakeoff(facts);
         }
@@ -2300,7 +2401,7 @@ async function extractFromPDFInner(
           const parts = await uploadTiles(tiles);
           cost.tiles += parts.length;
           const prompt = buildWmTableReadPrompt(projectName, page, parts.length);
-          const configured = ROLE_MODELS.transcription;
+          const configured = jobModels.transcription;
           const runCall = async (model: string): Promise<string> =>
             getCachedOrCallLLM(`${sourceHash}_wmtable_p${page}::${model}`, prompt, 'transcribe', async () =>
               await callWithRetry(async () => {
@@ -2313,9 +2414,7 @@ async function extractFromPDFInner(
                     temperature: Number(process.env.EXTRACTION_TEMPERATURE || '0'),
                     responseMimeType: 'application/json',
                     maxOutputTokens: MAX_OUTPUT_TOKENS,
-                    thinkingConfig: model === configured
-                      ? ROLE_THINKING.transcription
-                      : roleThinkingConfig('transcription', model, THINKING_BUDGET),
+                    thinkingConfig: roleThinkingConfig('transcription', model, THINKING_BUDGET),
                   },
                 });
                 let acc = '', usage: any = null;
@@ -2351,12 +2450,6 @@ async function extractFromPDFInner(
         factsIn: TakeoffFacts,
         candidatePages: number[],
       ): Promise<TakeoffFacts> => {
-        // Route B shelved after Keele live proof (pr77_evidence.md): lite-model
-        // route tracing returned partial segments (9-14m vs 43m desired) at
-        // good calibration — a wrong priced length is worse than blank+flag.
-        // Re-enable only with a stronger grounding model / route-following
-        // design proven on Keele within +-10% of 79m total.
-        if (process.env.ENABLE_WM_GEOMETRY_ROUTE_B !== 'true') return factsIn;
         if (!wmGeometryNeeded(factsIn) || candidatePages.length === 0) return factsIn;
         try {
           // Servicing page = candidate with the most sewer/WM transcript
@@ -2394,7 +2487,7 @@ async function extractFromPDFInner(
           cost.tiles += parts.length;
           const plan = planTiles(dims.width, dims.height, dpi, TILE_PX, TILE_OVERLAP);
           const prompt = buildWmGeometryPrompt(projectName, page, parts.length, plan.cols, plan.rows);
-          const configured = ROLE_MODELS.transcription;
+          const configured = jobModels.transcription;
           const runCall = async (model: string): Promise<string> =>
             getCachedOrCallLLM(`${sourceHash}_wmgeometry_p${page}::${model}`, prompt, 'transcribe', async () =>
               await callWithRetry(async () => {
@@ -2405,9 +2498,7 @@ async function extractFromPDFInner(
                     temperature: Number(process.env.EXTRACTION_TEMPERATURE || '0'),
                     responseMimeType: 'application/json',
                     maxOutputTokens: MAX_OUTPUT_TOKENS,
-                    thinkingConfig: model === configured
-                      ? ROLE_THINKING.transcription
-                      : roleThinkingConfig('transcription', model, THINKING_BUDGET),
+                    thinkingConfig: roleThinkingConfig('transcription', model, THINKING_BUDGET),
                   },
                 });
                 let acc = '', usage: any = null;
@@ -2484,6 +2575,7 @@ async function extractFromPDFInner(
             cost,
             batchConcurrency: BATCH_CONCURRENCY,
             modelFallback,
+            model: jobModels.watermain,
           });
           facts = reconcileTakeoff(facts);
         }
@@ -2604,7 +2696,7 @@ async function extractFromPDFInner(
 
       const parts = await mapLimit(tileBatches, BATCH_CONCURRENCY, async (batch, bi) => {
         const media = batch.length > 0 ? batch : [await preparePdfPart(pdfBuffer)];
-        const configured = ROLE_MODELS.single;
+        const configured = jobModels.single;
         // One single-pass call on ONE model (PR34: model, thinking config,
         // telemetry bucket and eval-cache key all follow the model called,
         // exactly as in transcribeCall above).
@@ -2627,9 +2719,7 @@ async function extractFromPDFInner(
                   temperature: Number(process.env.EXTRACTION_TEMPERATURE || '0'),
                   responseMimeType: 'application/json',
                   maxOutputTokens: MAX_OUTPUT_TOKENS,
-                  thinkingConfig: model === configured
-                    ? ROLE_THINKING.single
-                    : roleThinkingConfig('single', model, THINKING_BUDGET),
+                  thinkingConfig: roleThinkingConfig('single', model, THINKING_BUDGET),
                 },
               });
               let acc = '', usage: any = null, finishReason: string | null = null;
@@ -2731,6 +2821,7 @@ async function extractFromPDFInner(
           cost,
           batchConcurrency: BATCH_CONCURRENCY,
           modelFallback,
+          model: jobModels.watermain,
         });
       }
 
@@ -3564,6 +3655,9 @@ export async function runSecondPassWatermain(
     /** PR34: the job's model-fallback state. Optional so standalone
      *  callers keep working; a private state is created when omitted. */
     modelFallback?: ModelFallbackState;
+    /** PR80 S13: the job's effective watermain model (Hydrogen on
+     *  raster-routed jobs). Defaults to the configured WM role model. */
+    model?: string;
   }
 ): Promise<boolean> {
   if (facts.watermain && facts.watermain.length > 0) {
@@ -3581,7 +3675,7 @@ export async function runSecondPassWatermain(
 
   const wmParts = await mapLimit(batches, batchConcurrency, async (batch, bi) => {
     const media = batch.length > 0 ? batch : [await preparePdfPart(pdfBuffer)];
-    const configured = ROLE_MODELS.watermain;
+    const configured = options.model ?? ROLE_MODELS.watermain;
     // One watermain call on ONE model (PR34: model, thinking config,
     // telemetry bucket and eval-cache key follow the model called).
     const runCall = async (model: string): Promise<string> =>

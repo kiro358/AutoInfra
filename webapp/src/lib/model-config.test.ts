@@ -87,6 +87,18 @@ describe('usesThinkingLevels', () => {
     expect(usesThinkingLevels('gemini-2.5-flash-lite')).toBe(false);
     expect(usesThinkingLevels('gemini-2.5-pro')).toBe(false);
   });
+
+  it('is true for named Gemini 4-family ids with no version digit (PR80)', () => {
+    // gemini-helium 400'd on thinkingBudget in the 2026-12-30 A/B.
+    expect(usesThinkingLevels('gemini-helium')).toBe(true);
+    expect(usesThinkingLevels('gemini-4-hydrogen')).toBe(true);
+    expect(usesThinkingLevels('gemini-4-neon')).toBe(true);
+    expect(usesThinkingLevels('gemini-4-carbon')).toBe(true);
+    expect(thinkingConfigFor('gemini-helium', 1024)).toEqual({ thinkingLevel: ThinkingLevel.LOW });
+    // MINIMAL is unsupported on gemini-4-neon — named ids floor at LOW.
+    expect(thinkingConfigFor('gemini-4-neon', 0)).toEqual({ thinkingLevel: ThinkingLevel.LOW });
+    expect(thinkingConfigFor('gemini-4-hydrogen', 0)).toEqual({ thinkingLevel: ThinkingLevel.LOW });
+  });
 });
 
 describe('thinkingConfigFor — 2.5-era models keep the numeric budget', () => {

@@ -815,3 +815,17 @@ describe('PR42 elevation recovery', () => {
     expect(byLabel(facts, 'MH1')).toMatchObject({ depth: 3 });
   });
 });
+
+describe('fragmented watermain callouts (PR80)', () => {
+  it('joins diameter and keyword split across adjacent lines', () => {
+    const facts = assembleTranscriptTakeoff([
+      { tile: 1, blocks: [
+        ['50mm', 'DOMESTIC WATERMAIN'],
+        ['200mmØ PVC', 'FIRE LINE'],
+        ['150mm HYDRANT LEAD'],
+      ]},
+    ], 'T');
+    const dias = facts.watermain.map((w) => w.pipeDiameter).sort((a, b) => (a ?? 0) - (b ?? 0));
+    expect(dias).toEqual([50, 150, 200]);
+  });
+});

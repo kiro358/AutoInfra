@@ -664,7 +664,8 @@ function processLines(lines: string[], out: Sink, warnings: string[], tile: numb
   }
 
   let matched = false;
-  for (const line of lines) {
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
     const run = parseRunCallout(line);
     if (run) {
       matched = true;
@@ -704,7 +705,23 @@ function processLines(lines: string[], out: Sink, warnings: string[], tile: numb
       }
       continue;
     }
-    const wm = parseWatermainCallout(line);
+    // PR80: fragmented transcripts (stronger models split callouts
+    // across lines: "50mm" / "DOMESTIC WATERMAIN") — when the single
+    // line does not parse but carries a diameter or a WM keyword, try
+    // it joined with each neighbour. The joined evidence line is what
+    // lands on the fact, so provenance shows both fragments.
+    let wm = parseWatermainCallout(line);
+    let wmEvidence = line;
+    const wmFragment = (t: string) =>
+      t.trim().length <= 40 && (/^\d{2,4}\s*(?:mm|Ø)/i.test(t.trim()) || /WATERMAIN|DOMESTIC|FIRE\s+LINE|HYDRANT\s+LEAD/i.test(t));
+    if (!wm && wmFragment(line)) {
+      for (const neighbour of [lines[li + 1], lines[li - 1]]) {
+        if (!neighbour || !wmFragment(neighbour)) continue;
+        const joined = `${line} ${neighbour}`;
+        wm = parseWatermainCallout(joined);
+        if (wm) { wmEvidence = joined; break; }
+      }
+    }
     if (wm) {
       matched = true;
       // Emit even with no stated length. Most drawings label the main
@@ -726,7 +743,7 @@ function processLines(lines: string[], out: Sink, warnings: string[], tile: numb
           pipeDiameter: wm.diameterMm,
           ocSc: null,
           avgCover: null,
-          source: { method: 'transcript', tile, evidence: line },
+          source: { method: 'transcript', tile, evidence: wmEvidence },
         });
         if (wm.lengthM == null) {
           out.withheld.push({

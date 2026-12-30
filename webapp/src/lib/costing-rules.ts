@@ -592,6 +592,29 @@ export function priceTakeoff(
     laborEach: 0,
   }));
 
+  // PR74 tracer convention: corpus truth sheets carry TRACER at half
+  // the total watermain length (41 sheets, exact half; Keele desired
+  // carries full length — estimator variance, flagged derived).
+  // Only when lengths are known and no tracer was captured.
+  const wmTotalLength = watermain.reduce((a, w) => a + (w.length > 0 ? w.length : 0), 0);
+  if (wmTotalLength > 0 && !watermainSpecials.some((sp) => /TRACER/i.test(sp.specialName))) {
+    const qty = Math.ceil(wmTotalLength / 2);
+    watermainSpecials.push({
+      item: watermainSpecials.length + 1,
+      specialName: 'TRACER',
+      quantity: qty,
+      costEach: 0,
+      thrustBlock: 0,
+      anodeCost: 0,
+      laborEach: 0,
+    });
+    withheld.push({
+      entity: 'TRACER', field: 'quantity', kind: 'derived',
+      question: `Tracer wire quantity derived as half the watermain length (${wmTotalLength}m / 2 = ${qty}m) per corpus convention — confirm (some sheets carry full length).`,
+      defaultApplied: { value: qty, source: 'derived: tracer = WM length/2 (corpus census, 41 sheets)' },
+    });
+  }
+
   const watermainValves: WatermainValve[] = facts.watermainValves.map((v, i) => ({
     item: i + 1,
     valveSize: v.valveSize,

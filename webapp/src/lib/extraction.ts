@@ -24,7 +24,11 @@ import { setGlobalDispatcher, Agent, ProxyAgent } from 'undici';
 import crypto from 'crypto';
 import { AsyncLocalStorage } from 'async_hooks';
 import { getSinglePassPrompt, getPageLocatorPrompt, getImageOnlyRecheckPrompt, getTranscriptionPrompt, getWatermainExtractionPrompt } from './modular-prompts';
-import { renderTilesFlat, renderPageThumbnails, measureDrawnContent, IMAGE_MIME, type DrawnContentStat } from './rasterize';
+import { renderTilesFlat, renderTilesFlatDetailed, renderPageThumbnails, measureDrawnContent, IMAGE_MIME, type DrawnContentStat } from './rasterize';
+import {
+  resolveBatchConcurrency, isWmGeometryRouteBEnabled, isBlankTileSkipDisabled,
+  planBlankBatchSkips, type CallTiming,
+} from './perf-wins';
 import { normalizeLabel, runSignature } from './compare-facts';
 import { assembleTranscriptTakeoff } from './transcript-takeoff';
 import { applyWmTableMiner, wmTableFiring, WM_TABLE_MINER_ID, type VisionWmTableRead } from './wm-table-miner';
@@ -220,7 +224,9 @@ const MAX_OUTPUT_TOKENS = Number(process.env.MAX_OUTPUT_TOKENS) || 32768;
 // budget so the JSON response truncated (structures, emitted last, collapsed to 0 on
 // dense projects) and (b) was the dominant token COST. AI Studio's smaller default
 // thinking masked this locally. Capping thinking fixes the truncation AND cuts cost.
-const THINKING_BUDGET = envNumber(process.env.THINKING_BUDGET, 8192);
+// PR84: code default aligned to prod (deploy.yml pins THINKING_BUDGET=1024)
+// so local/eval runs measure prod thinking (LOW on 3.x), not MEDIUM.
+const THINKING_BUDGET = envNumber(process.env.THINKING_BUDGET, 1024);
 
 // Per-role thinking configs (PR30): locator/recheck/verify pin thinking OFF
 // (they return tiny JSON verdicts; the locator previously set NO config and
@@ -249,8 +255,13 @@ export type CostAcc = {
   promptTokens: number; outputTokens: number; thoughtsTokens?: number;
   totalTokens: number; llmCalls: number; tiles: number; dpi: number;
   byModel?: Record<string, ModelUsageBucket>;
+  /** PR84 per-call timings, completion order (debug bundle modelUsage). */
+  callTimings?: CallTiming[];
 };
-function addUsage(cost: CostAcc, usage: any, model: string) {
+function addUsage(
+  cost: CostAcc, usage: any, model: string,
+  timing?: { role: string; startedAtMs: number; tiles?: number },
+) {
   if (!usage) return;
   const prompt = usage.promptTokenCount || 0;
   const output = usage.candidatesTokenCount || 0;
@@ -269,6 +280,19 @@ function addUsage(cost: CostAcc, usage: any, model: string) {
   bucket.outputTokens += output;
   bucket.thoughtsTokens += thoughts;
   bucket.totalTokens += usage.totalTokenCount || 0;
+  if (timing) {
+    const record: CallTiming = {
+      role: timing.role,
+      model,
+      durationMs: Math.max(0, Date.now() - timing.startedAtMs),
+      promptTokens: prompt,
+      outputTokens: output,
+      thoughtsTokens: thoughts,
+      ...(timing.tiles != null ? { tiles: timing.tiles } : {}),
+    };
+    (cost.callTimings ??= []).push(record);
+    logEvent('INFO', 'extraction.call_timing', { ...record });
+  }
 }
 const locatorMemo = new Map<string, number[]>();
 const tilePartsMemo = new Map<string, any[]>();
@@ -650,12 +674,13 @@ async function locateRelevantPages(
   }
 
   const text = await getCachedOrCallLLM(`${sourceHash}_pagelocator`, prompt, 'locator', async () => {
+    const callStartedAtMs = Date.now();
     const response = await callWithRetry(async () => ai.models.generateContent({
       model: ROLE_MODELS.locator,
       contents: [{ role: 'user', parts }],
       config: { temperature: 0, responseMimeType: 'application/json', thinkingConfig: ROLE_THINKING.locator },
     }));
-    if (cost) addUsage(cost, (response as any).usageMetadata, ROLE_MODELS.locator);
+    if (cost) addUsage(cost, (response as any).usageMetadata, ROLE_MODELS.locator, { role: 'locator', startedAtMs: callStartedAtMs });
     return response.text || '{}';
   }, projectName);
 
@@ -1284,12 +1309,13 @@ async function recheckImageOnlyPages(
   }
 
   const text = await getCachedOrCallLLM(`${sourceHash}_imageonlylocator`, prompt, 'locator', async () => {
+    const callStartedAtMs = Date.now();
     const response = await callWithRetry(async () => ai.models.generateContent({
       model: ROLE_MODELS.recheck,
       contents: [{ role: 'user', parts }],
       config: { temperature: 0, responseMimeType: 'application/json', thinkingConfig: ROLE_THINKING.recheck },
     }));
-    if (cost) addUsage(cost, (response as any).usageMetadata, ROLE_MODELS.recheck);
+    if (cost) addUsage(cost, (response as any).usageMetadata, ROLE_MODELS.recheck, { role: 'recheck', startedAtMs: callStartedAtMs });
     return response.text || '{}';
   }, projectName);
 
@@ -1374,6 +1400,9 @@ async function extractFromPDFInner(
     recoveredAsSingle: 0,
     degenerateRecovered: 0,
     blocks: null as number | null,
+    blankTiles: 0,
+    blankBatchesSkipped: 0,
+    blankTilesSkipped: 0,
   };
   // PR66 dense-raster tiling firings (page -> boosted DPI), recorded by
   // resolveTileDpi at tile-planning time and stamped onto the page
@@ -1796,6 +1825,9 @@ async function extractFromPDFInner(
         recoveredAsSingle: tileAcc.renderFailed ? null : tileAcc.recoveredAsSingle,
         degenerateRecovered: tileAcc.renderFailed ? null : tileAcc.degenerateRecovered,
         blocks: tileAcc.blocks,
+        blankTiles: tileAcc.blankTiles,
+        blankBatchesSkipped: tileAcc.blankBatchesSkipped,
+        blankTilesSkipped: tileAcc.blankTilesSkipped,
         ...(tileAcc.renderFailed ? { renderFailed: true as const } : {}),
       };
     };
@@ -2040,11 +2072,14 @@ async function extractFromPDFInner(
       });
 
       let tiles: Buffer[] = [];
+      let inkFractions: number[] = [];
       try {
-        tiles = await renderTilesFlat(pdfBuffer, pages, {
+        const detailed = await renderTilesFlatDetailed(pdfBuffer, pages, {
           dpi: TILE_DPI, tilePx: TILE_PX, overlapPx: TILE_OVERLAP, maxTilesPerPage: PER_PAGE, maxTilesTotal,
           dpiByPage: dpiByPage.size > 0 ? dpiByPage : undefined,
         });
+        tiles = detailed.tiles;
+        inkFractions = detailed.inkFractions;
         tileAcc.rendered = tiles.length;
         tileAcc.perPageRendered = deriveRenderedPerPage(tileAcc.plannedPages, PER_PAGE, maxTilesTotal, tiles.length);
       } catch (e: any) {
@@ -2060,13 +2095,28 @@ async function extractFromPDFInner(
       console.log(`      [extraction.ts] Rendered + uploaded ${tileParts.length} tile(s) from ${pages.length} page(s) for transcription.`);
 
       const BATCH_TILES = Number(process.env.BATCH_TILES) || 16;
-      const BATCH_CONCURRENCY = Number(process.env.BATCH_CONCURRENCY) || 3;
+      const BATCH_CONCURRENCY = resolveBatchConcurrency(); // PR84 default 6; env wins
       const tileBatches: any[][] = [];
       for (let i = 0; i < tileParts.length; i += BATCH_TILES) tileBatches.push(tileParts.slice(i, i + BATCH_TILES));
       if (tileBatches.length === 0) {
         tileAcc.transcribed = 0;
         tileAcc.blocks = 0;
         return [];
+      }
+      // PR84 blank-tile skip: whole all-blank batches never reach the
+      // model; their tiles enter the transcript empty and every sent
+      // batch keeps its original index/offset/cache key. Loud, counted.
+      const blankPlan = planBlankBatchSkips(inkFractions, BATCH_TILES, isBlankTileSkipDisabled());
+      tileAcc.blankTiles = blankPlan.blankTiles;
+      tileAcc.blankBatchesSkipped = blankPlan.skipBatches.size;
+      tileAcc.blankTilesSkipped = blankPlan.skippedTiles;
+      if (blankPlan.skipBatches.size > 0) {
+        console.warn(`      [extraction.ts] Blank-tile skip: ${blankPlan.skipBatches.size} all-blank batch(es) (${blankPlan.skippedTiles} tile(s)) not sent to the model.`);
+        logEvent('WARNING', 'extraction.blank_tile_skip', {
+          batchesSkipped: blankPlan.skipBatches.size,
+          tilesSkipped: blankPlan.skippedTiles,
+          blankTiles: blankPlan.blankTiles,
+        });
       }
 
       // One transcription call: prompt -> stream -> parsed object. Shared by the first
@@ -2089,6 +2139,7 @@ async function extractFromPDFInner(
             // tiled inference takes many seconds, and a non-streaming request
             // leaves the socket idle long enough to be dropped (UND_ERR_SOCKET).
             return await callWithRetry(async () => {
+              const callStartedAtMs = Date.now();
               const stream = await aiTranscription.models.generateContentStream({
                 model,
                 contents: [{ role: 'user', parts: [{ text: prompt }, ...batch] }],
@@ -2109,7 +2160,7 @@ async function extractFromPDFInner(
                 const fr = chunk.candidates?.[0]?.finishReason;
                 if (fr) finishReason = String(fr);
               }
-              addUsage(cost, usage, model);
+              addUsage(cost, usage, model, { role: 'transcription', startedAtMs: callStartedAtMs, tiles: batch.length });
               if (finishReason && finishReason !== 'STOP') {
                 console.warn(`      [extraction.ts] finishReason=${finishReason} (response hit a limit — output may be truncated).`);
               }
@@ -2156,6 +2207,9 @@ async function extractFromPDFInner(
 
       const batchResults = await mapLimit(tileBatches, BATCH_CONCURRENCY, async (batch, bi) => {
         const tileOffset = bi * BATCH_TILES;
+        if (blankPlan.skipBatches.has(bi)) {
+          return batch.map((_, i) => ({ tile: tileOffset + i + 1, blocks: [] as string[][] }));
+        }
         const label = `batch ${bi + 1}/${tileBatches.length}`;
         const parsed = await transcribeCall(
           batch, tileOffset, `${sourceHash}_transcribe_b${bi}of${tileBatches.length}`, label
@@ -2249,7 +2303,7 @@ async function extractFromPDFInner(
         : [];
 
       const BATCH_TILES = Number(process.env.BATCH_TILES) || 16;
-      const BATCH_CONCURRENCY = Number(process.env.BATCH_CONCURRENCY) || 3;
+      const BATCH_CONCURRENCY = resolveBatchConcurrency(); // PR84 default 6; env wins
 
       // EXTRACTION_MODE: defaults to 'hybrid' (text-layer for TrueType pages, vision
       // transcribe + deterministic grammar for raster/SHX pages). Setting
@@ -2281,12 +2335,13 @@ async function extractFromPDFInner(
               'Include an answer only when the sheet clearly shows the value; omit any question you cannot confirm from the drawing.',
             ].join('\n');
             const text = await getCachedOrCallLLM(`${sourceHash}_vectorverify_p${page}`, prompt, 'vector-verify', async () => {
+              const callStartedAtMs = Date.now();
               const response = await callWithRetry(async () => aiVerify.models.generateContent({
                 model: ROLE_MODELS.verify,
                 contents: [{ role: 'user', parts: [{ text: prompt }, { inlineData: { mimeType: IMAGE_MIME, data: thumb.img.toString('base64') } }] }],
                 config: { temperature: 0, responseMimeType: 'application/json', thinkingConfig: ROLE_THINKING.verify },
               }));
-              if (cost) addUsage(cost, (response as any).usageMetadata, ROLE_MODELS.verify);
+              if (cost) addUsage(cost, (response as any).usageMetadata, ROLE_MODELS.verify, { role: 'verify', startedAtMs: callStartedAtMs });
               return response.text || '{}';
             }, projectName);
             const parsed = JSON.parse(text);
@@ -2407,6 +2462,7 @@ async function extractFromPDFInner(
               await callWithRetry(async () => {
                 // Streaming, like every tiled call: a non-streaming
                 // request leaves the socket idle long enough to drop.
+                const callStartedAtMs = Date.now();
                 const stream = await aiTranscription.models.generateContentStream({
                   model,
                   contents: [{ role: 'user', parts: [{ text: prompt }, ...parts] }],
@@ -2422,7 +2478,7 @@ async function extractFromPDFInner(
                   acc += chunk.text || '';
                   if (chunk.usageMetadata) usage = chunk.usageMetadata;
                 }
-                addUsage(cost, usage, model);
+                addUsage(cost, usage, model, { role: 'wm-table-hook', startedAtMs: callStartedAtMs, tiles: parts.length });
                 return acc;
               }));
           let text: string;
@@ -2450,6 +2506,11 @@ async function extractFromPDFInner(
         factsIn: TakeoffFacts,
         candidatePages: number[],
       ): Promise<TakeoffFacts> => {
+        // PR84: restore the PR77 shelf gate (#105) clobbered by a later
+        // rebase — Route B failed its +-10% bar and stays OFF unless
+        // ENABLE_WM_GEOMETRY_ROUTE_B=true. DISABLE_WM_GEOMETRY (inside
+        // wmGeometryNeeded) still kills all of S12.
+        if (!isWmGeometryRouteBEnabled()) return factsIn;
         if (!wmGeometryNeeded(factsIn) || candidatePages.length === 0) return factsIn;
         try {
           // Servicing page = candidate with the most sewer/WM transcript
@@ -2491,6 +2552,7 @@ async function extractFromPDFInner(
           const runCall = async (model: string): Promise<string> =>
             getCachedOrCallLLM(`${sourceHash}_wmgeometry_p${page}::${model}`, prompt, 'transcribe', async () =>
               await callWithRetry(async () => {
+                const callStartedAtMs = Date.now();
                 const stream = await aiTranscription.models.generateContentStream({
                   model,
                   contents: [{ role: 'user', parts: [{ text: prompt }, ...parts] }],
@@ -2506,7 +2568,7 @@ async function extractFromPDFInner(
                   acc += chunk.text || '';
                   if (chunk.usageMetadata) usage = chunk.usageMetadata;
                 }
-                addUsage(cost, usage, model);
+                addUsage(cost, usage, model, { role: 'wm-geometry', startedAtMs: callStartedAtMs, tiles: parts.length });
                 return acc;
               }));
           let text: string;
@@ -2706,6 +2768,7 @@ async function extractFromPDFInner(
             // non-streaming request leaves the socket idle long enough to be dropped
             // (UND_ERR_SOCKET). Streaming keeps tokens flowing so the socket stays live.
             return await callWithRetry(async () => {
+              const callStartedAtMs = Date.now();
               const stream = await aiSingle.models.generateContentStream({
                 model,
                 contents: [{ role: 'user', parts: [{ text: prompt }, ...media] }],
@@ -2732,7 +2795,7 @@ async function extractFromPDFInner(
                 const fr = chunk.candidates?.[0]?.finishReason;
                 if (fr) finishReason = String(fr);
               }
-              addUsage(cost, usage, model);
+              addUsage(cost, usage, model, { role: 'single', startedAtMs: callStartedAtMs, tiles: media.length });
               if (finishReason && finishReason !== 'STOP') {
                 console.warn(`      [extraction.ts] finishReason=${finishReason} (response hit a limit — output may be truncated).`);
               }
@@ -3663,7 +3726,7 @@ export async function runSecondPassWatermain(
   if (facts.watermain && facts.watermain.length > 0) {
     return false;
   }
-  const { projectName, sourceHash, tileBatches, pdfBuffer, preparePdfPart, ai, cost, batchConcurrency = 3 } = options;
+  const { projectName, sourceHash, tileBatches, pdfBuffer, preparePdfPart, ai, cost, batchConcurrency = resolveBatchConcurrency() } = options;
   const fbState = options.modelFallback ?? createModelFallbackState(FALLBACK_MODEL);
   if (!tileBatches || (tileBatches.length === 0 && !pdfBuffer)) {
     return false;
@@ -3681,6 +3744,7 @@ export async function runSecondPassWatermain(
     const runCall = async (model: string): Promise<string> =>
       getCachedOrCallLLM(`${sourceHash}_watermain_b${bi}of${batches.length}::${model}`, wmPrompt, 'watermain', async () => {
         return await callWithRetry(async () => {
+          const callStartedAtMs = Date.now();
           const stream = await ai.models.generateContentStream({
             model,
             contents: [{ role: 'user', parts: [{ text: wmPrompt }, ...media] }],
@@ -3700,7 +3764,7 @@ export async function runSecondPassWatermain(
             const fr = chunk.candidates?.[0]?.finishReason;
             if (fr) finishReason = String(fr);
           }
-          addUsage(cost, usage, model);
+          addUsage(cost, usage, model, { role: 'watermain', startedAtMs: callStartedAtMs, tiles: media.length });
           if (finishReason && finishReason !== 'STOP') {
             console.warn(`      [extraction.ts] finishReason=${finishReason} (response hit a limit — output may be truncated).`);
           }

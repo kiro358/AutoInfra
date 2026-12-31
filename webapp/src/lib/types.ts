@@ -460,6 +460,13 @@ export interface TileDiagnostics {
    *  failure) — rendered is then 0 for a non-cap reason, and no truncation
    *  warning is derived from it. */
   renderFailed?: boolean;
+  /** PR84: physically blank tiles (ink fraction under the census-picked
+   *  threshold) seen at render, whether or not their batch skipped. */
+  blankTiles?: number;
+  /** PR84: whole all-blank batches not sent to the model (their tiles
+   *  enter the transcript as empty). Absent/0 = nothing skipped. */
+  blankBatchesSkipped?: number;
+  blankTilesSkipped?: number;
 }
 
 /**
@@ -589,6 +596,9 @@ export interface TakeoffFacts {
     /** Per-model usage buckets (PR30). Optional: legacy facts carry none and
      *  are priced on the aggregate at the fallback rate card. */
     byModel?: Record<string, ModelUsageBucket>;
+    /** PR84 per-call timings (role/model/duration/tokens/tiles), in
+     *  completion order. Optional: legacy facts carry none. */
+    callTimings?: import('./perf-wins').CallTiming[];
   };
   // Verbatim per-tile callout transcription (vision-as-transcriber path). Optional —
   // populated when EXTRACTION_MODE=transcribe|hybrid; persisted via predicted_facts.json.

@@ -100,8 +100,12 @@ export async function POST(request: NextRequest) {
           setStage('documents');
           noteStage('documents');
           const report: PopulateReport = { summaryCells: {}, summaryErrors: [] };
-          const xlsxBuffer = await populateTemplate(extraction, params, report);
-          const quoteBuffer = await generateQuote(extraction, params);
+          // PR84: workbook and quote are independent outputs of the same
+          // priced extraction — overlap them instead of serialising.
+          const [xlsxBuffer, quoteBuffer] = await Promise.all([
+            populateTemplate(extraction, params, report),
+            generateQuote(extraction, params),
+          ]);
           noteStage('done');
           logEvent('INFO', 'documents.done', {
             summaryCells: report.summaryCells,

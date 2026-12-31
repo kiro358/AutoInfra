@@ -5,7 +5,8 @@ import {
   isWmGeometryRouteBEnabled,
   planBlankBatchSkips,
   resolveBatchConcurrency,
-  summarizeCallTimings,
+  summarizeCallTimings, planPageBatches, transcriptCacheKeyMaterial,
+  isValidCachedTranscript, isTranscriptCacheDisabled, isPerPageRoutingDisabled,
 } from './perf-wins';
 
 describe('PR84 resolveBatchConcurrency', () => {
@@ -84,5 +85,32 @@ describe('PR84 call timing summary', () => {
     expect(s.totalDurationMs).toBe(450);
     expect(s.byRole.transcription).toEqual({ calls: 2, durationMs: 400, maxDurationMs: 300 });
     expect(summarizeCallTimings(undefined).calls).toBe(0);
+  });
+});
+
+describe('PR87 perf experiments', () => {
+  it('page batches never cross page boundaries, numbering preserved', () => {
+    expect(planPageBatches([2,3],[20,6],4)).toEqual([
+      {start:0,end:4,page:2},{start:4,end:8,page:2},{start:8,end:12,page:2},
+      {start:12,end:16,page:2},{start:16,end:20,page:2},
+      {start:20,end:24,page:3},{start:24,end:26,page:3}]);
+    expect(planPageBatches([1],[0],4)).toEqual([]);
+  });
+  it('cache key changes with model/dpi/pages, stable otherwise', () => {
+    const base={sourceHash:'h',pages:[2,3],dpiByPage:{2:600,3:600},modelByPage:{2:'a',3:'b'},batchTiles:4,promptHash:'p',version:1};
+    expect(transcriptCacheKeyMaterial(base)).toBe(transcriptCacheKeyMaterial({...base}));
+    expect(transcriptCacheKeyMaterial({...base,modelByPage:{2:'a',3:'c'}})).not.toBe(transcriptCacheKeyMaterial(base));
+    expect(transcriptCacheKeyMaterial({...base,dpiByPage:{2:500,3:600}})).not.toBe(transcriptCacheKeyMaterial(base));
+  });
+  it('validates cached transcript shape', () => {
+    expect(isValidCachedTranscript([{tile:1,blocks:[['x']]}])).toBe(true);
+    expect(isValidCachedTranscript([])).toBe(false);
+    expect(isValidCachedTranscript([{tile:1,blocks:[[1]]}])).toBe(false);
+    expect(isValidCachedTranscript(null)).toBe(false);
+  });
+  it('kill switches', () => {
+    expect(isTranscriptCacheDisabled({})).toBe(false);
+    expect(isTranscriptCacheDisabled({DISABLE_TRANSCRIPT_CACHE:'1'})).toBe(true);
+    expect(isPerPageRoutingDisabled({DISABLE_PER_PAGE_ROUTING:'true'})).toBe(true);
   });
 });

@@ -147,3 +147,38 @@ export function summarizeCallTimings(
   }
   return summary;
 }
+
+/** PR87 experiment wins. Pure helpers; extraction.ts owns call sites. */
+export function isTranscriptCacheDisabled(env: Record<string,string|undefined>=process.env): boolean {
+  const v=env.DISABLE_TRANSCRIPT_CACHE; if(v===undefined) return false;
+  const t=v.trim().toLowerCase(); return t!==''&&t!=='false'&&t!=='0'&&t!=='no';
+}
+export function isPerPageRoutingDisabled(env: Record<string,string|undefined>=process.env): boolean {
+  const v=env.DISABLE_PER_PAGE_ROUTING; if(v===undefined) return false;
+  const t=v.trim().toLowerCase(); return t!==''&&t!=='false'&&t!=='0'&&t!=='no';
+}
+/** Cache identity: every input that can change a transcript. Hash computed by caller. */
+export function transcriptCacheKeyMaterial(parts: {
+  sourceHash: string; pages: number[]; dpiByPage: Record<number,number>;
+  modelByPage: Record<number,string>; batchTiles: number; promptHash: string; version: number;
+}): string {
+  const dpi = parts.pages.map(p=>`${p}:${parts.dpiByPage[p]??''}`).join(',');
+  const models = parts.pages.map(p=>`${p}:${parts.modelByPage[p]??''}`).join(',');
+  return ['v'+parts.version, parts.sourceHash, parts.pages.join(','), dpi, models, 'b'+parts.batchTiles, parts.promptHash].join('|');
+}
+export interface PageBatch { start: number; end: number; page: number; }
+/** Batches that never cross a page boundary (per-page model routing).
+ *  perPageCounts parallel to pages. Order/numbering preserved. */
+export function planPageBatches(pages: number[], perPageCounts: number[], batchTiles: number): PageBatch[] {
+  const out: PageBatch[] = []; let offset = 0;
+  pages.forEach((page,i)=>{ const n = perPageCounts[i] ?? 0;
+    for(let s=0;s<n;s+=batchTiles) out.push({start:offset+s,end:offset+Math.min(s+batchTiles,n),page});
+    offset += n; });
+  return out;
+}
+/** Validate a cached transcript payload before replaying it. */
+export function isValidCachedTranscript(v: unknown): v is {tile:number;blocks:string[][]}[] {
+  return Array.isArray(v) && v.length>0 && v.every(t=>t&&typeof t==='object'
+    && Number.isFinite((t as any).tile) && Array.isArray((t as any).blocks)
+    && (t as any).blocks.every((b:any)=>Array.isArray(b)&&b.every((x:any)=>typeof x==='string')));
+}

@@ -253,7 +253,9 @@ export const SPECIALIST_REGISTRY: SpecialistEntry[] = [
     detector:
       'A watermain diameter fact with no stated length on a located servicing sheet. Route A: ' +
       'positioned-text anchors on text/vector sheets. Route B: one dedicated per-tile coordinate-' +
-      'grounding pass over the servicing page tiles on raster sheets (whole-sheet grounding proven ' +
+      'grounding pass over the servicing page tiles on raster sheets, SHELVED default-off behind ' +
+      'ENABLE_WM_GEOMETRY_ROUTE_B=true (PR77 #105, restored PR84 after a rebase clobbered the gate; ' +
+      'whole-sheet grounding proven ' +
       'bad, pr76). Calibration: >=2 length-labelled reference runs on the same sheet, spread <=7% ' +
       'prices, 7-15% prices with loud uncertainty flag, else withhold + flag. Derived lengths ' +
       'rounded up, provenance-labelled in AUDIT; stated length always beats derived. Specials from ' +

@@ -29,6 +29,7 @@
  */
 import { AsyncLocalStorage } from 'async_hooks';
 import { SPECIALIST_REGISTRY, isSpecialistDisabled } from './specialists';
+import { summarizeCallTimings, type CallTiming, type CallTimingSummary } from './perf-wins';
 import { chamberPriceFlags } from './chamber-ogs';
 import type {
   ExtractionResult,
@@ -332,6 +333,9 @@ export interface DebugBundle {
   modelUsage: {
     cost: TakeoffFacts['cost'] | null;
     estimate: ReturnType<typeof estimateModelCosts>;
+    /** PR84 per-call role/model/duration/tokens/tiles + per-role summary. */
+    callTimings: CallTiming[];
+    callTimingSummary: CallTimingSummary;
   };
 }
 
@@ -345,6 +349,7 @@ const HOW_TO_DEBUG = [
   'specialists.firings + killSwitches: which specialists fired and which were switched off.',
   'stageTimings + events job.heartbeat: where time went; a frozen job stops heartbeating in one stage.',
   'modelUsage.estimate: per-model tokens/calls and estimated USD (rate card in observability.ts).',
+  'modelUsage.callTimings: per-call role/model/durationMs/tokens/tiles — where extracting wall-clock went.',
 ];
 
 export function buildDebugBundle(input: {
@@ -422,6 +427,8 @@ export function buildDebugBundle(input: {
     modelUsage: {
       cost: facts?.cost ?? null,
       estimate: estimateModelCosts(facts?.cost?.byModel),
+      callTimings: facts?.cost?.callTimings ?? [],
+      callTimingSummary: summarizeCallTimings(facts?.cost?.callTimings),
     },
   };
 }

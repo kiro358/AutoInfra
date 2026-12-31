@@ -249,6 +249,16 @@ export function tileDiagnosticsWarnings(tiles: TileDiagnostics): string[] {
     );
   }
 
+  // PR84 blank-tile skip is loud, never silent: whole all-blank batches
+  // were not sent to the model (physically blank tiles only).
+  if ((tiles.blankBatchesSkipped ?? 0) > 0) {
+    warnings.push(
+      `Blank-tile skip: ${tiles.blankBatchesSkipped} all-blank tile batch(es) ` +
+      `(${tiles.blankTilesSkipped ?? 0} tile(s)) were not sent to the model — ` +
+      `those tiles measured physically blank (ink under the census threshold).`
+    );
+  }
+
   // Cap truncation — but not when rendering itself failed: a render failure
   // is a different loss (surfaced via the call-failure path), and calling it
   // truncation would misattribute it.

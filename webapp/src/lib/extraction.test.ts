@@ -911,16 +911,17 @@ describe('PR30 role-based model assignment — module wiring (clean env)', () =>
     });
   });
 
-  it('pins thinking levels for the 3.x defaults: MINIMAL for the verdict roles, MEDIUM at the code-default budget (PR34)', () => {
+  it('pins thinking levels for the 3.x defaults: MINIMAL for the verdict roles, LOW at the code-default budget (PR84: default = prod 1024)', () => {
     // 3.5-flash-lite is a 3.x model → thinkingLevel, never a numeric budget.
     // Locator/recheck/verify pin thinking OFF → MINIMAL on 3.x;
-    // transcription/single/watermain at the code-default budget 8192 → MEDIUM.
+    // transcription/single/watermain at the code-default budget 1024
+    // (aligned to deploy.yml prod in PR84, was 8192/MEDIUM) → LOW.
     expect(ROLE_THINKING.locator).toEqual({ thinkingLevel: ThinkingLevel.MINIMAL });
     expect(ROLE_THINKING.recheck).toEqual({ thinkingLevel: ThinkingLevel.MINIMAL });
     expect(ROLE_THINKING.verify).toEqual({ thinkingLevel: ThinkingLevel.MINIMAL });
-    expect(ROLE_THINKING.transcription).toEqual({ thinkingLevel: ThinkingLevel.MEDIUM });
-    expect(ROLE_THINKING.single).toEqual({ thinkingLevel: ThinkingLevel.MEDIUM });
-    expect(ROLE_THINKING.watermain).toEqual({ thinkingLevel: ThinkingLevel.MEDIUM });
+    expect(ROLE_THINKING.transcription).toEqual({ thinkingLevel: ThinkingLevel.LOW });
+    expect(ROLE_THINKING.single).toEqual({ thinkingLevel: ThinkingLevel.LOW });
+    expect(ROLE_THINKING.watermain).toEqual({ thinkingLevel: ThinkingLevel.LOW });
   });
 
   it('resolves every role location to us and the fallback model to gemini-3.1-flash-lite (PR34 locations, PR36 fallback)', () => {

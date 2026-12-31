@@ -39,6 +39,30 @@ export interface TileOptions {
 export interface PageTiles {
   page: number; // 1-indexed
   tiles: Buffer[]; // JPEG buffers, reading order (row-major)
+  /** PR84: per-tile ink fraction (sampled dark pixels, min-channel < 200),
+   *  parallel to `tiles`. Feeds the blank-tile batch skip; a physically
+   *  blank tile reads ~0, real drawing tiles read percent-level ink. */
+  inkFractions: number[];
+}
+
+/** Sampled ink fraction of a rendered tile canvas (stride 4 both axes —
+ *  160k samples on a 1600px tile, cheap next to the JPEG encode). */
+function tileInkFraction(ctx: SKRSContext2D, w: number, h: number): number {
+  try {
+    const { data } = ctx.getImageData(0, 0, w, h);
+    let ink = 0;
+    let sampled = 0;
+    for (let y = 0; y < h; y += 4) {
+      let i = y * w * 4;
+      for (let x = 0; x < w; x += 4, i += 16) {
+        sampled++;
+        if (Math.min(data[i], data[i + 1], data[i + 2]) < 200) ink++;
+      }
+    }
+    return sampled > 0 ? ink / sampled : 0;
+  } catch {
+    return 1; // ink unknown -> never blank (fail-open to sending)
+  }
 }
 
 // pdfjs needs a canvas factory to create intermediate canvases in Node.
@@ -104,6 +128,7 @@ export async function renderPdfPagesToTiles(
         const cols = Math.max(1, Math.ceil((W - overlapPx) / step));
         const rows = Math.max(1, Math.ceil((H - overlapPx) / step));
         const tiles: Buffer[] = [];
+        const inkFractions: number[] = [];
         for (let r = 0; r < rows && tiles.length < maxTilesPerPage; r++) {
           for (let c = 0; c < cols && tiles.length < maxTilesPerPage; c++) {
             const sx = Math.min(c * step, Math.max(0, W - tilePx));
@@ -112,7 +137,9 @@ export async function renderPdfPagesToTiles(
             const sh = Math.min(tilePx, H - sy);
             if (sw <= 0 || sh <= 0) continue;
             const tile = createCanvas(sw, sh);
-            tile.getContext('2d').drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh);
+            const tileCtx = tile.getContext('2d');
+            tileCtx.drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh);
+            inkFractions.push(tileInkFraction(tileCtx, sw, sh));
             // Async encode runs off the main thread; the sync toBuffer() froze the
             // server for seconds per page, stalling job polls and health checks.
             tiles.push(await tile.encode('jpeg', TILE_JPEG_QUALITY));
@@ -123,7 +150,7 @@ export async function renderPdfPagesToTiles(
         // A 36x48in sheet at 150 DPI is a ~155 MB canvas; free it before the next page.
         full.width = 0;
         full.height = 0;
-        result.push({ page: pageNum, tiles });
+        result.push({ page: pageNum, tiles, inkFractions });
       } finally {
         page.cleanup?.();
       }
@@ -259,14 +286,25 @@ export async function renderTilesFlat(
   pages: number[],
   opts: TileOptions & { maxTilesTotal?: number } = {}
 ): Promise<Buffer[]> {
+  return (await renderTilesFlatDetailed(pdfBuffer, pages, opts)).tiles;
+}
+
+/** renderTilesFlat + per-tile ink fractions (PR84 blank-tile skip). */
+export async function renderTilesFlatDetailed(
+  pdfBuffer: Buffer,
+  pages: number[],
+  opts: TileOptions & { maxTilesTotal?: number } = {}
+): Promise<{ tiles: Buffer[]; inkFractions: number[] }> {
   const { maxTilesTotal = 48, ...tileOpts } = opts;
   const perPage = await renderPdfPagesToTiles(pdfBuffer, pages, tileOpts);
-  const flat: Buffer[] = [];
+  const tiles: Buffer[] = [];
+  const inkFractions: number[] = [];
   for (const p of perPage) {
-    for (const t of p.tiles) {
-      flat.push(t);
-      if (flat.length >= maxTilesTotal) return flat;
+    for (let i = 0; i < p.tiles.length; i++) {
+      tiles.push(p.tiles[i]);
+      inkFractions.push(p.inkFractions[i] ?? 1);
+      if (tiles.length >= maxTilesTotal) return { tiles, inkFractions };
     }
   }
-  return flat;
+  return { tiles, inkFractions };
 }

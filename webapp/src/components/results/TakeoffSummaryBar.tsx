@@ -6,6 +6,11 @@ import { formatCurrency, formatMeters, formatNumber } from '@/lib/formatters';
 
 export interface TakeoffSummaryBarProps {
   totalCost: number;
+  /** PR82 workbook SUMMARY bridge; when present totalCost is the workbook grand total. */
+  bridge?: { label: string; total: number }[];
+  markup?: number;
+  blankPriceCount?: number;
+  proxyPricedCount?: number;
   totalPipeLength: number;
   structureCount: number;
   valveCount: number;
@@ -13,6 +18,10 @@ export interface TakeoffSummaryBarProps {
 
 export const TakeoffSummaryBar: React.FC<TakeoffSummaryBarProps> = ({
   totalCost,
+  bridge,
+  markup,
+  blankPriceCount,
+  proxyPricedCount,
   totalPipeLength,
   structureCount,
   valveCount,
@@ -22,7 +31,12 @@ export const TakeoffSummaryBar: React.FC<TakeoffSummaryBarProps> = ({
       tone: 'is-accent',
       label: 'Total estimate',
       value: formatCurrency(totalCost),
-      sub: 'All trades combined',
+      sub: bridge?.length
+        ? bridge.map((b) => `${b.label} ${formatCurrency(b.total)}`).join(' · ') +
+          (markup && markup > 0.01 ? ` · MARKUP ${formatCurrency(markup)}` : '') +
+          (blankPriceCount ? ` · ⚠ ${blankPriceCount} unpriced (supplier quote)` : '') +
+          (proxyPricedCount ? ` · ${proxyPricedCount} proxy-priced` : '')
+        : 'All trades combined',
       icon: <DollarIcon size={16} />,
     },
     {

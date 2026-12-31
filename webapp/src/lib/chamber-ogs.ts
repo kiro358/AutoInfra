@@ -44,6 +44,22 @@ export function isManholeProxyChamber(description: string): boolean {
     || /\bBACKFLOW\s+PREVENTER\b/.test(d);
 }
 
+/** PR82: split chamber/OGS rows into truly blank-priced (supplier quote)
+ * vs manhole-proxy priced (JF/valve/BFP). The debug bundle previously
+ * listed proxy rows as blank, overstating the unpriced gap. */
+export function chamberPriceFlags(descriptions: string[]): {
+  blank: string[];
+  proxyPriced: string[];
+} {
+  const blank: string[] = [];
+  const proxyPriced: string[] = [];
+  for (const d of descriptions) {
+    if (!/CHAMBER|CULTEC|JELLYFISH|\bJF\b|BFP|OGS/i.test(d)) continue;
+    (isManholeProxyChamber(d) ? proxyPriced : blank).push(d);
+  }
+  return { blank, proxyPriced };
+}
+
 export interface ChamberCandidate {
   label: string;
   model: string | null;

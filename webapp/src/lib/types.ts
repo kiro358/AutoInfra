@@ -697,7 +697,22 @@ export interface ProjectRecord {
 
 // ============ API Response Types ============
 
+/** PR82: headline money parsed from the workbook SUMMARY cached values,
+ * so the completion UI states the same total the workbook shows. */
+export interface WorkbookTotals {
+  grandTotal: number;
+  /** Section bridge (SEWER/MANHOLES/WATERMAIN aggregated by family). */
+  sections: { label: string; total: number }[];
+  /** Markup not already inside section totals (LONG template); 0 on SHORT. */
+  markup: number;
+  /** Chamber/OGS rows with no price (supplier quote needed). */
+  blankPriceCount: number;
+  /** JF/valve/BFP rows priced as regular manholes (confirm supplier price). */
+  proxyPricedCount: number;
+}
+
 export interface ProcessResponse {
+  totals?: WorkbookTotals;
   projectId: string;
   extraction: ExtractionResult;
   /** Extraction run telemetry (tokens, tiles, LLM calls) for the Telemetry tab. */

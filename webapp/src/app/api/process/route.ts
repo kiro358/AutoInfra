@@ -114,6 +114,7 @@ export async function POST(request: NextRequest) {
             xlsxBase64: xlsxBuffer.toString('base64'),
             quoteBase64: quoteBuffer.toString('base64'),
             status: 'completed',
+            totals: report.totals,
             cost: facts.cost,
             processedAt: new Date().toISOString(),
             ...(isDebugBundleDisabled()

@@ -35,6 +35,12 @@ export interface Job<R = unknown> {
   /** PR78: last sign of life (stage change / heartbeat tick). A running
    * job whose lastProgressAt stops moving is the frozen-job signature. */
   lastProgressAt?: number;
+  /** PR82: when the current stage began (stage elapsed in UI). */
+  stageSince?: number;
+  /** PR82: last 60s heartbeat tick while running. Stops when the worker
+   * freezes/dies — the UI stale-warning signal (lastProgressAt only
+   * moves on stage change, so it cannot serve this). */
+  heartbeatAt?: number;
   error?: string;
   failureKind?: JobFailureKind;
   /** Machine-/operator-readable detail behind a failure. In particular, a
@@ -63,7 +69,10 @@ export interface JobView<R = unknown> {
   stage: JobStage;
   fileName: string;
   elapsedMs: number;
+  createdAt: number;
   lastProgressAt?: number;
+  stageSince?: number;
+  heartbeatAt?: number;
   error?: string;
   failureKind?: JobFailureKind;
   diagnostic?: string;
@@ -150,7 +159,10 @@ export class JobStore<R = unknown> {
       stage: job.stage,
       fileName: job.fileName,
       elapsedMs: job.updatedAt - job.createdAt,
+      createdAt: job.createdAt,
       lastProgressAt: job.lastProgressAt,
+      stageSince: job.stageSince,
+      heartbeatAt: job.heartbeatAt,
       error: job.error,
       failureKind: job.failureKind,
       diagnostic: job.diagnostic,
@@ -318,6 +330,7 @@ export class JobStore<R = unknown> {
       fileName,
       createdAt: t,
       updatedAt: t,
+      stageSince: t,
     };
     this.jobs.set(job.id, job);
     logEvent('INFO', 'job.created', { jobId: job.id, fileName });
@@ -331,6 +344,8 @@ export class JobStore<R = unknown> {
       if (watchdogFired) return;
       job.stage = stage;
       job.updatedAt = this.now();
+      job.stageSince = job.updatedAt;
+      job.heartbeatAt = job.updatedAt;
       job.lastProgressAt = job.updatedAt;
       logEvent('INFO', 'job.stage', { jobId: job.id, stage });
       this.notify(job);
@@ -361,6 +376,7 @@ export class JobStore<R = unknown> {
         const heartbeatTimer = setInterval(() => {
           if (job.status !== 'running') return;
           const nowMs = this.now();
+          job.heartbeatAt = nowMs;
           logEvent('INFO', 'job.heartbeat', {
             jobId: job.id,
             stage: job.stage,

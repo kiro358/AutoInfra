@@ -80,6 +80,31 @@ function readSavedRates(): string | null {
   }
 }
 
+/* PR82 frontend job persistence: the job id lives in the URL (?job=<id>)
+ * so refresh/reopen/share restores the server-side job, and recent jobs
+ * are remembered locally. Server records persist 7 days; a server-wide
+ * recent list is deliberately NOT exposed (no auth — it would leak every
+ * user's jobs). */
+export interface RecentJob { id: string; fileName: string; at: number }
+const RECENT_KEY = 'autoinfra_recent_jobs';
+function readRecentJobs(): RecentJob[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_KEY);
+    const list = raw ? (JSON.parse(raw) as RecentJob[]) : [];
+    return Array.isArray(list) ? list.filter((j) => j && j.id).slice(0, 8) : [];
+  } catch { return []; }
+}
+function rememberJob(id: string, fileName: string): RecentJob[] {
+  const list = [{ id, fileName, at: Date.now() }, ...readRecentJobs().filter((j) => j.id !== id)].slice(0, 8);
+  try { window.localStorage.setItem(RECENT_KEY, JSON.stringify(list)); } catch { /* private mode */ }
+  return list;
+}
+function setJobInUrl(id: string | null) {
+  const url = new URL(window.location.href);
+  if (id) url.searchParams.set('job', id); else url.searchParams.delete('job');
+  window.history.replaceState(null, '', url.toString());
+}
+
 const POLL_MS = 2500;
 const MAX_WAIT_MS = 45 * 60_000;
 const MAX_CONSECUTIVE_POLL_ERRORS = 8;
@@ -89,9 +114,20 @@ const MAX_CONSECUTIVE_POLL_ERRORS = 8;
  * are retried (a laptop sleeping or a proxy blip must not kill a 5-minute job);
  * a job the server no longer knows about, or a failed job, ends the wait.
  */
+export interface JobPollState {
+  stage?: string;
+  status?: string;
+  fileName?: string;
+  createdAt?: number;
+  stageSince?: number;
+  heartbeatAt?: number;
+  lastProgressAt?: number;
+}
+
 async function pollJob(
   jobId: string,
-  onStage: (stage: string) => void
+  onStage: (stage: string) => void,
+  onPoll?: (state: JobPollState) => void
 ): Promise<ProcessResponse> {
   const started = Date.now();
   let consecutiveErrors = 0;
@@ -118,6 +154,7 @@ async function pollJob(
     }
     consecutiveErrors = 0;
     if (body.stage) onStage(body.stage);
+    onPoll?.(body as JobPollState);
     if (body.status === 'completed' && body.result) return body.result as ProcessResponse;
     if (body.status === 'failed') throw new Error(body.error || 'Processing failed');
   }
@@ -130,6 +167,9 @@ export default function AutoInfraApp() {
   const [activeFile, setActiveFile] = useState<{ name: string; size: number } | null>(null);
   const [activeMode, setActiveMode] = useState<string>('default');
   const [jobStage, setJobStage] = useState<string>('queued');
+  const [jobPoll, setJobPoll] = useState<JobPollState | null>(null);
+  const [recentJobs, setRecentJobs] = useState<RecentJob[]>([]);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   // Benchmark metrics state
   const [perfSummary, setPerfSummary] = useState<PerformanceSummary | null>(null);
@@ -165,7 +205,30 @@ export default function AutoInfraApp() {
 
   useEffect(() => {
     loadBenchmarkMetrics();
+    setRecentJobs(readRecentJobs());
+    // PR82: restore a job from ?job=<id> (refresh / reopen / shared link).
+    const jobId = new URLSearchParams(window.location.search).get('job');
+    if (jobId) {
+      setAppState('processing');
+      setJobStage('queued');
+      pollJob(jobId, setJobStage, (state) => {
+        setJobPoll(state);
+        if (state.fileName) setActiveFile({ name: state.fileName, size: 0 });
+      })
+        .then((result) => { setProcessResult(result); setAppState('results'); })
+        .catch((err) => {
+          setUploadError(err instanceof Error ? err.message : 'Processing failed');
+          setAppState('upload');
+        });
+    }
   }, [loadBenchmarkMetrics]);
+
+  // 1s ticker for elapsed/heartbeat display while processing.
+  useEffect(() => {
+    if (appState !== 'processing') return;
+    const t = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [appState]);
 
   const handleProcessFile = useCallback(async (file: File, mode: string) => {
     setUploadError(null);
@@ -187,7 +250,9 @@ export default function AutoInfraApp() {
       if (!res.ok || !body.jobId) {
         throw new Error(body.error || `Upload failed (${res.status})`);
       }
-      const result = await pollJob(body.jobId, setJobStage);
+      setJobInUrl(body.jobId);
+      setRecentJobs(rememberJob(body.jobId, file.name));
+      const result = await pollJob(body.jobId, setJobStage, setJobPoll);
       setProcessResult(result);
       setAppState('results');
     } catch (err) {
@@ -197,6 +262,8 @@ export default function AutoInfraApp() {
   }, []);
 
   const handleReset = useCallback(() => {
+    setJobInUrl(null);
+    setJobPoll(null);
     setAppState('upload');
     setProcessResult(null);
     setActiveFile(null);
@@ -237,6 +304,28 @@ export default function AutoInfraApp() {
                 error={uploadError}
               />
             </div>
+
+            {recentJobs.length > 0 && (
+              <section className="mx-auto max-w-3xl mt-8" aria-label="Recent takeoffs">
+                <h2 className="text-[13px] font-semibold text-muted mb-3">Recent takeoffs</h2>
+                <ul className="grid gap-2">
+                  {recentJobs.map((j) => (
+                    <li key={j.id}>
+                      <a
+                        href={`/?job=${encodeURIComponent(j.id)}`}
+                        className="flex items-center justify-between rounded-[var(--radius-lg)] border border-line bg-surface px-4 py-3 text-[13.5px] shadow-[var(--shadow-xs)]"
+                      >
+                        <span className="font-medium text-primary truncate">{j.fileName}</span>
+                        <span className="text-muted shrink-0 ml-3">
+                          {new Date(j.at).toLocaleString()}
+                        </span>
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-2 text-[12px] text-muted">Jobs are kept on the server for 7 days — reopening a link restores its result.</p>
+              </section>
+            )}
 
             <section className="mx-auto max-w-5xl mt-16" aria-label="How it works">
               <ol className="grid gap-4 md:grid-cols-3">
@@ -303,8 +392,26 @@ export default function AutoInfraApp() {
               serverStage={jobStage}
             />
             <p className="mt-4 text-center text-[12.5px] text-muted">
-              Large drawing sets can take a few minutes. Keep this tab open.
+              Large drawing sets can take a few minutes. You can close this tab —
+              the job keeps running and this page URL restores it.
             </p>
+            {jobPoll?.createdAt && (
+              <p className="mt-2 text-center text-[12.5px] text-muted" aria-live="polite">
+                Elapsed {Math.max(0, Math.floor((nowMs - jobPoll.createdAt) / 1000))}s
+                {jobPoll.stageSince
+                  ? ` · this stage ${Math.max(0, Math.floor((nowMs - jobPoll.stageSince) / 1000))}s`
+                  : ''}
+                {jobPoll.heartbeatAt
+                  ? ` · server heartbeat ${Math.max(0, Math.floor((nowMs - jobPoll.heartbeatAt) / 1000))}s ago`
+                  : ''}
+              </p>
+            )}
+            {jobPoll?.heartbeatAt && nowMs - jobPoll.heartbeatAt > 150_000 && (
+              <p className="mt-2 text-center text-[13px] font-medium" role="alert">
+                ⚠ No server heartbeat for over 2 minutes — this job may be stuck.
+                Keep the URL; if it does not recover, upload the drawing set again.
+              </p>
+            )}
           </div>
         )}
 

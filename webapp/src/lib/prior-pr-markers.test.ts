@@ -1,0 +1,45 @@
+/**
+ * Prior-PR marker regression test (PR86).
+ *
+ * Twice, a rebase silently clobbered a shipped block: PR74's city-duplicate
+ * kill (caught only when CI verify failed and deploys stalled) and PR77's
+ * S12 Route B shelf gate (prod paid for a bar-failed pass until PR84).
+ * Behaviour tests exist for most of these, but a clobbered block can take
+ * its tests with it. This suite asserts the load-bearing markers survive
+ * in source, so a rebase that drops one fails loudly here.
+ *
+ * When a marker is legitimately renamed/removed, update this list in the
+ * same PR and say why in the PR body.
+ */
+import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const SRC = join(__dirname, '..');
+
+function read(rel: string): string {
+  return readFileSync(join(SRC, rel), 'utf8');
+}
+
+/** [file relative to src/, marker, owning PR / why it must survive] */
+const MARKERS: Array<[string, string, string]> = [
+  ['lib/reconcile.ts', 'city-scope-duplicate', 'PR74 city-duplicate kill (clobbered once)'],
+  ['lib/extraction.ts', 'ENABLE_WM_GEOMETRY_ROUTE_B', 'PR77 S12 Route B shelf gate (clobbered once)'],
+  ['lib/jobs.ts', 'DISABLE_JOB_STALE_REAPER', 'PR83 frozen-job reaper'],
+  ['lib/jobs.ts', 'queuePosition', 'PR83 visible queue position'],
+  ['lib/raster-routing.ts', 'DISABLE_RASTER_HYDROGEN', 'PR80 S13 raster routing kill switch'],
+  ['lib/chamber-ogs.ts', 'MANHOLE-PROXY', 'PR75 JF/valve/BFP proxy pricing flag'],
+  ['lib/spreadsheet.ts', 'fullCalcOnLoad', 'PR72/74 true cached totals'],
+  ['lib/spreadsheet.ts', 'PRICING CHECK', 'PR72 loud pricing audit'],
+  ['lib/specialists.ts', 'DISABLE_WM_GEOMETRY', 'S12 kill switch in registry'],
+  ['lib/specialists.ts', 'DISABLE_DENSE_RASTER_TILING', 'PR66 tiling kill switch in registry'],
+  ['lib/specialists.ts', 'DISABLE_CHAMBER_OGS', 'S11 chamber kill switch in registry'],
+];
+
+describe('prior-PR markers survive rebases', () => {
+  for (const [file, marker, why] of MARKERS) {
+    it(`${marker} present in ${file} (${why})`, () => {
+      expect(read(file)).toContain(marker);
+    });
+  }
+});

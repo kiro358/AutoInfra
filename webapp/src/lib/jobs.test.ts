@@ -349,31 +349,18 @@ describe('PR 65 observability: watchdog-armed + recheck freeze logs', () => {
     updatedAt: 1_500, // age at now=10_000 is 8_500 ms — past the 5_000 deadline
   };
 
-  it('logs the frozen-job signature once per record when the re-check serves an over-deadline hydrated record', async () => {
-    const cap = captureConsoleError();
-    try {
-      const port = freezePort({ ...frozenRunning });
-      const store = new JobStore<string>({
-        maxConcurrent: 1,
-        maxActive: 5,
-        ttlMs: 60_000,
-        deadlineMs: 5_000,
-        persistence: port,
-        now: () => 10_000,
-      });
-      // First poll hydrates (memory miss — no re-check, no log yet).
-      expect(await store.getAsync('job-frozen')).toMatchObject({ status: 'running' });
-      // Subsequent polls re-check and serve the still-running store record:
-      // the freeze names itself — once.
-      expect(await store.getAsync('job-frozen')).toMatchObject({ status: 'running' });
-      expect(await store.getAsync('job-frozen')).toMatchObject({ status: 'running' });
-      const hits = cap.lines.filter((l) => /still non-terminal/.test(l));
-      expect(hits).toHaveLength(1);
-      expect(hits[0]).toContain('job-frozen');
-      expect(hits[0]).toContain('8500');
-    } finally {
-      cap.restore();
-    }
+  it('PR83: over-deadline hydrated record is reaped to interrupted on first poll (was: served running + log)', async () => {
+    const port = freezePort({ ...frozenRunning });
+    const store = new JobStore<string>({
+      maxConcurrent: 1,
+      maxActive: 5,
+      ttlMs: 60_000,
+      deadlineMs: 5_000,
+      persistence: port,
+      now: () => 10_000,
+    });
+    expect(await store.getAsync('job-frozen')).toMatchObject({ status: 'failed', failureKind: 'interrupted' });
+    expect(await store.getAsync('job-frozen')).toMatchObject({ status: 'failed' });
   });
 
   it('does not log the freeze signature for a fresh (within-deadline) hydrated record', async () => {
@@ -394,5 +381,75 @@ describe('PR 65 observability: watchdog-armed + recheck freeze logs', () => {
     } finally {
       cap.restore();
     }
+  });
+});
+
+describe('PR83 frozen-job guarantee', () => {
+  it('poll enforcement cuts a simulated hang even if watchdog timer never fires, releases slot', async () => {
+    let now = 0;
+    const store = new JobStore<string>({ maxConcurrent: 1, maxActive: 5, ttlMs: 10_000_000, deadlineMs: 1_000, now: () => now });
+    const hang = deferred<string>();
+    const id = store.start('hang.pdf', () => hang.promise);
+    await tick();
+    expect(store.get(id)?.status).toBe('running');
+    now = 5_000; // past deadline; real setTimeout(1000) has not fired in test time
+    const view = store.get(id);
+    expect(view?.status).toBe('failed');
+    expect(view?.failureKind).toBe('watchdog-timeout');
+    // slot released: next job runs and completes
+    const id2 = store.start('ok.pdf', async () => 'done');
+    await tick(); await tick();
+    expect(store.get(id2)?.status).toBe('completed');
+    hang.resolve('late');
+    await tick();
+    expect(store.get(id)?.status).toBe('failed'); // late result discarded
+  });
+
+  it('queued job past deadline is terminalized, waiter cancelled, queuePosition visible', async () => {
+    let now = 0;
+    const store = new JobStore<string>({ maxConcurrent: 1, maxActive: 5, ttlMs: 10_000_000, deadlineMs: 1_000, now: () => now });
+    const hang = deferred<string>();
+    store.start('first.pdf', () => hang.promise);
+    const queuedId = store.start('second.pdf', async () => 'never');
+    await tick();
+    expect(store.get(queuedId)?.queuePosition).toBe(1);
+    now = 2_000;
+    store.enforceDeadlines();
+    expect(store.get(queuedId)?.status).toBe('failed');
+    expect(store.get(queuedId)?.failureKind).toBe('watchdog-timeout');
+    hang.resolve('x');
+    await tick(); await tick();
+    expect(store.get(queuedId)?.status).toBe('failed');
+  });
+
+  it('stale hydrated orphan is reaped to interrupted and persisted; fresh hydrated is not', async () => {
+    let now = 100_000;
+    const transitions: Job<string>[] = [];
+    const stale: Job<string> = { id: 'orphan', status: 'running', stage: 'extracting', fileName: 'k.pdf', createdAt: 0, updatedAt: 1_000, heartbeatAt: 1_000 };
+    const port: JobPersistencePort<string> = {
+      onTransition: (j) => transitions.push({ ...j }),
+      load: async () => ({ ...stale }),
+    };
+    const store = new JobStore<string>({ maxConcurrent: 1, maxActive: 5, ttlMs: 10_000_000, deadlineMs: 30_000, persistence: port, now: () => now });
+    const view = await store.getAsync('orphan');
+    expect(view?.status).toBe('failed');
+    expect(view?.failureKind).toBe('interrupted');
+    expect(transitions.at(-1)?.status).toBe('failed');
+
+    const fresh: Job<string> = { ...stale, id: 'fresh', updatedAt: 99_000, heartbeatAt: 99_500 };
+    const port2: JobPersistencePort<string> = { onTransition: () => {}, load: async () => ({ ...fresh }) };
+    const store2 = new JobStore<string>({ maxConcurrent: 1, maxActive: 5, ttlMs: 10_000_000, deadlineMs: 30_000, persistence: port2, now: () => now });
+    expect((await store2.getAsync('fresh'))?.status).toBe('running');
+  });
+
+  it('kill switch disables reaper', async () => {
+    let now = 0;
+    const store = new JobStore<string>({ maxConcurrent: 1, maxActive: 5, ttlMs: 10_000_000, deadlineMs: 1_000, staleReaperDisabled: true, now: () => now });
+    const hang = deferred<string>();
+    const id = store.start('hang.pdf', () => hang.promise);
+    await tick();
+    now = 5_000;
+    expect(store.get(id)?.status).toBe('running');
+    hang.resolve('x');
   });
 });

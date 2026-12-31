@@ -76,7 +76,16 @@ export interface JobView<R = unknown> {
   error?: string;
   failureKind?: JobFailureKind;
   diagnostic?: string;
+  /** PR83: 1-based position in the concurrency queue when queued. */
+  queuePosition?: number;
   result?: R;
+}
+
+interface JobControl {
+  runningSince?: number;
+  released: boolean;
+  /** Terminalize as watchdog-timeout + release slot exactly once. */
+  fire: () => void;
 }
 
 export class JobStore<R = unknown> {
@@ -96,7 +105,11 @@ export class JobStore<R = unknown> {
    */
   private readonly recheckFreezeLogged = new Set<string>();
   private running = 0;
-  private readonly waiting: Array<() => void> = [];
+  private readonly waiting: Array<{ id: string; grant: () => void; cancelled: boolean }> = [];
+  /** PR83: per-owned-job controls so deadline enforcement does not depend
+   * solely on the watchdog setTimeout (starved if the event loop blocks,
+   * absent entirely for queued jobs and hydrated orphans). */
+  private readonly controls = new Map<string, JobControl>();
 
   constructor(
     private readonly opts: {
@@ -116,6 +129,9 @@ export class JobStore<R = unknown> {
       deadlineMs?: number;
       /** Explicit test/config override for DISABLE_JOB_WATCHDOG. */
       watchdogDisabled?: boolean;
+      /** PR83 kill switch: DISABLE_JOB_STALE_REAPER disables poll/sweep
+       * deadline enforcement + stale hydrated-record terminalization. */
+      staleReaperDisabled?: boolean;
       /**
        * Optional write-through persistence. When present, every state
        * transition is notified and getAsync can read jobs back after a
@@ -125,7 +141,68 @@ export class JobStore<R = unknown> {
       persistence?: JobPersistencePort<R>;
       now?: () => number;
     }
-  ) {}
+  ) {
+    // PR83: independent enforcement tick. The watchdog timer lives in the
+    // same event loop as the work; this sweeper (plus poll-path checks in
+    // get/getAsync) guarantees terminal state within ~deadline+60s even
+    // if that timer is starved, and bounds queued jobs which never had a
+    // watchdog armed at all.
+    if (this.opts.deadlineMs && !this.opts.watchdogDisabled && !this.opts.staleReaperDisabled) {
+      const t = setInterval(() => this.enforceDeadlines(), 60_000);
+      (t as { unref?: () => void }).unref?.();
+    }
+  }
+
+  /**
+   * PR83 frozen-job guarantee. Three classes, all bounded by deadlineMs:
+   * (1) owned running past deadline (watchdog timer starved/blocked) ->
+   * watchdog-timeout via control.fire(); (2) owned queued past deadline
+   * (never armed a watchdog) -> watchdog-timeout, waiter cancelled;
+   * (3) hydrated non-terminal whose last sign of life (heartbeat /
+   * progress / update) is older than deadline -> failed/interrupted and
+   * persisted. Class (3) is the deploy-overlap orphan: job created on the
+   * old instance after the new instance's boot reconciliation scanned,
+   * old instance dies, record served non-terminal forever because the
+   * PR65 freeze detector only logged. Heartbeats persist every 60s, so a
+   * live worker's record never looks stale by this measure.
+   */
+  enforceDeadlines(): void {
+    if (this.opts.watchdogDisabled || this.opts.staleReaperDisabled) return;
+    const deadlineMs = this.opts.deadlineMs;
+    if (!deadlineMs) return;
+    const now = this.now();
+    for (const job of [...this.jobs.values()]) {
+      if (job.status !== 'queued' && job.status !== 'running') continue;
+      const control = this.controls.get(job.id);
+      if (control) {
+        if (job.status === 'running' && control.runningSince !== undefined && now - control.runningSince > deadlineMs) {
+          logEvent('ERROR', 'job.deadline_enforced', { jobId: job.id, stage: job.stage, elapsedMs: now - control.runningSince });
+          control.fire();
+        } else if (job.status === 'queued' && now - job.createdAt > deadlineMs) {
+          for (const w of this.waiting) if (w.id === job.id) w.cancelled = true;
+          logEvent('ERROR', 'job.queue_deadline_enforced', { jobId: job.id, elapsedMs: now - job.createdAt });
+          control.fire();
+        }
+      } else if (this.hydrated.has(job.id)) {
+        const lastLife = Math.max(job.heartbeatAt ?? 0, job.lastProgressAt ?? 0, job.updatedAt);
+        if (now - lastLife > deadlineMs) this.terminalizeStaleHydrated(job, now - lastLife);
+      }
+    }
+  }
+
+  private terminalizeStaleHydrated(job: Job<R>, staleMs: number): void {
+    job.status = 'failed';
+    job.failureKind = 'interrupted';
+    job.error = 'This takeoff was interrupted — the server restarted before it finished. Please re-upload.';
+    job.diagnostic =
+      `interrupted: hydrated record still non-terminal ${staleMs} ms after last sign of life ` +
+      `(deadline ${this.opts.deadlineMs} ms); worker gone (deploy-overlap orphan), reaped on poll/sweep (PR83).`;
+    job.updatedAt = this.now();
+    this.hydrated.delete(job.id);
+    this.recheckFreezeLogged.delete(job.id);
+    logEvent('ERROR', 'job.stale_hydrated_reaped', { jobId: job.id, staleMs });
+    this.notify(job);
+  }
 
   private now(): number {
     return this.opts.now ? this.opts.now() : Date.now();
@@ -166,11 +243,16 @@ export class JobStore<R = unknown> {
       error: job.error,
       failureKind: job.failureKind,
       diagnostic: job.diagnostic,
+      queuePosition:
+        job.status === 'queued'
+          ? this.waiting.filter((w) => !w.cancelled).findIndex((w) => w.id === job.id) + 1 || undefined
+          : undefined,
       result: job.status === 'completed' ? job.result : undefined,
     };
   }
 
   get(id: string): JobView<R> | undefined {
+    this.enforceDeadlines();
     this.sweep();
     const job = this.jobs.get(id);
     if (!job) return undefined;
@@ -224,7 +306,9 @@ export class JobStore<R = unknown> {
       this.jobs.set(id, job);
       this.hydrated.add(id);
     }
-    return this.view(job);
+    // PR83: first poll after hydration already reaps a stale orphan.
+    this.enforceDeadlines();
+    return this.view(this.jobs.get(id) ?? job);
   }
 
   /**
@@ -351,8 +435,31 @@ export class JobStore<R = unknown> {
       this.notify(job);
     };
 
-    void this.acquire()
+    const control: JobControl = {
+      released: false,
+      fire: () => {
+        if (job.status === 'completed' || job.status === 'failed') return;
+        watchdogFired = true;
+        const deadlineMs = this.opts.deadlineMs ?? 0;
+        const err = new JobWatchdogError(deadlineMs);
+        job.status = 'failed';
+        job.failureKind = 'watchdog-timeout';
+        job.error = err.userMessage;
+        job.diagnostic = err.diagnostic;
+        job.updatedAt = this.now();
+        this.notify(job);
+        if (control.runningSince !== undefined && !control.released) {
+          control.released = true;
+          this.release();
+        }
+      },
+    };
+    this.controls.set(job.id, control);
+
+    void this.acquire(job.id)
       .then(async () => {
+        if (watchdogFired || job.status === 'failed') return; // queue-deadline reaped
+        control.runningSince = this.now();
         job.status = 'running';
         setStage('extracting');
         const watchdogMs = this.opts.watchdogDisabled ? undefined : this.opts.deadlineMs;
@@ -377,6 +484,10 @@ export class JobStore<R = unknown> {
           if (job.status !== 'running') return;
           const nowMs = this.now();
           job.heartbeatAt = nowMs;
+          // PR83: persist heartbeat so a hydrated record's sign of life is
+          // current; without this the stale-reaper cannot distinguish a
+          // live long extraction from a dead worker.
+          this.notify(job);
           logEvent('INFO', 'job.heartbeat', {
             jobId: job.id,
             stage: job.stage,
@@ -388,7 +499,7 @@ export class JobStore<R = unknown> {
         const watchdogPromise = watchdogMs
           ? new Promise<never>((_resolve, reject) => {
               timer = setTimeout(() => {
-                watchdogFired = true;
+                control.fire();
                 reject(new JobWatchdogError(watchdogMs));
               }, watchdogMs);
             })
@@ -441,30 +552,40 @@ export class JobStore<R = unknown> {
           clearInterval(heartbeatTimer);
           // Release is tied to the race, not to the underlying work
           // promise. A hung promise therefore cannot retain the worker.
-          this.release();
+          // PR83: exactly once — poll/sweep enforcement may have released.
+          if (!control.released) {
+            control.released = true;
+            this.release();
+          }
+          this.controls.delete(job.id);
         }
       });
 
     return job.id;
   }
 
-  private acquire(): Promise<void> {
+  private acquire(id: string): Promise<void> {
     if (this.running < this.opts.maxConcurrent) {
       this.running++;
       return Promise.resolve();
     }
     return new Promise((resolve) => {
-      this.waiting.push(() => {
-        this.running++;
-        resolve();
+      this.waiting.push({
+        id,
+        cancelled: false,
+        grant: () => {
+          this.running++;
+          resolve();
+        },
       });
     });
   }
 
   private release(): void {
     this.running--;
-    const next = this.waiting.shift();
-    if (next) next();
+    let next = this.waiting.shift();
+    while (next?.cancelled) next = this.waiting.shift();
+    if (next) next.grant();
   }
 }
 
@@ -528,6 +649,14 @@ export function isJobWatchdogDisabled(
   return !FALSEY_ENV_VALUES.has(raw.trim().toLowerCase());
 }
 
+export function isJobStaleReaperDisabled(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const raw = env.DISABLE_JOB_STALE_REAPER;
+  if (raw === undefined) return false;
+  return !FALSEY_ENV_VALUES.has(raw.trim().toLowerCase());
+}
+
 function envInt(name: string, fallback: number): number {
   const n = Number(process.env[name]);
   return Number.isInteger(n) && n > 0 ? n : fallback;
@@ -542,5 +671,6 @@ export const jobStore: JobStore =
     maxActive: envInt('MAX_ACTIVE_JOBS', 10),
     ttlMs: envInt('JOB_TTL_MINUTES', 60) * 60_000,
     deadlineMs: isJobWatchdogDisabled() ? undefined : envInt('JOB_DEADLINE_MINUTES', 30) * 60_000,
+    staleReaperDisabled: isJobStaleReaperDisabled(),
     persistence: createJobPersistenceFromEnv(),
   }));

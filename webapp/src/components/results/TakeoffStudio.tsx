@@ -173,7 +173,11 @@ export const TakeoffStudio: React.FC<TakeoffStudioProps> = ({ result, onReset })
       />
 
       <TakeoffSummaryBar
-        totalCost={headline.totalCost}
+        totalCost={result.totals?.grandTotal ?? headline.totalCost}
+        bridge={result.totals?.sections}
+        markup={result.totals?.markup}
+        blankPriceCount={result.totals?.blankPriceCount}
+        proxyPricedCount={result.totals?.proxyPricedCount}
         totalPipeLength={grandTotalPipeLength}
         structureCount={headline.structureCount}
         valveCount={headline.appurtenanceCount}

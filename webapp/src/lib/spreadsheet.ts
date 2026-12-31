@@ -1,10 +1,10 @@
 import ExcelJS from 'exceljs';
 import path from 'path';
-import { ExtractionResult, GlobalParams, WithheldItem } from './types';
+import { ExtractionResult, GlobalParams, WithheldItem, WorkbookTotals } from './types';
 import { DEFAULT_PARAMS, TEMPLATE_LAYOUT, RowBlock, blockCapacity } from './constants';
 import { standardFeeKind } from './costing-rules';
 import { classifySystems, groupBySystem, SystemClassification } from './system-classification';
-import { isManholeProxyChamber } from './chamber-ogs';
+import { chamberPriceFlags, isManholeProxyChamber } from './chamber-ogs';
 import { recalculateWorkbook } from './formula-evaluator';
 
 import fs from 'fs';
@@ -21,6 +21,60 @@ export interface PopulateReport {
   /** Cached numeric cells on SUMMARY OF ESTIMATE after server-side recalc. */
   summaryCells: Record<string, number>;
   summaryErrors: string[];
+  /** PR82 headline totals parsed from SUMMARY cached values. */
+  totals?: WorkbookTotals;
+}
+
+/**
+ * PR82: parse the headline money bridge from SUMMARY OF ESTIMATE cached
+ * values (post-recalc). SHORT: labels col C, sale totals col M (markup
+ * already inside section totals), grand = TOTALS row. LONG: labels col D,
+ * subtotals col Q (pre-markup), grand = row below the M.U. % row.
+ * Returns undefined when the layout does not match — caller falls back
+ * to the extraction-derived headline rather than showing a wrong total.
+ */
+export function parseSummaryTotals(
+  summary: ExcelJS.Worksheet,
+  templateType: 'SHORT' | 'LONG',
+  descriptions: string[]
+): WorkbookTotals | undefined {
+  const labelCol = templateType === 'SHORT' ? 3 : 4;
+  const totalCol = templateType === 'SHORT' ? 13 : 17;
+  const num = (row: number, col: number): number | undefined => {
+    const v = summary.getCell(row, col).value as { result?: unknown } | number | null;
+    const n = typeof v === 'number' ? v : v && typeof v === 'object' ? v.result : undefined;
+    return typeof n === 'number' && Number.isFinite(n) ? n : undefined;
+  };
+  const families = new Map<string, number>();
+  let subtotal: number | undefined;
+  let grandTotal: number | undefined;
+  for (let row = 1; row <= 40; row++) {
+    const label = String(summary.getCell(row, labelCol).value ?? '').trim().toUpperCase();
+    const fam = /^(SEWER|MANHOLES|WATERMAIN)\b/.exec(label)?.[1];
+    if (fam) {
+      const v = num(row, totalCol);
+      if (v !== undefined) families.set(fam, (families.get(fam) ?? 0) + v);
+    } else if (label === 'TOTALS') {
+      subtotal = num(row, totalCol);
+      if (templateType === 'SHORT') grandTotal = subtotal;
+    }
+    // LONG: grand total sits one row below the M.U. % row, same column.
+    for (let col = 1; col <= totalCol; col++) {
+      if (String(summary.getCell(row, col).value ?? '').trim().toUpperCase() === 'M.U. %') {
+        if (templateType === 'LONG') grandTotal = num(row + 1, totalCol);
+      }
+    }
+  }
+  if (grandTotal === undefined || families.size === 0) return undefined;
+  const sectionSum = [...families.values()].reduce((a, b) => a + b, 0);
+  const flags = chamberPriceFlags(descriptions);
+  return {
+    grandTotal,
+    sections: [...families.entries()].map(([label, total]) => ({ label, total })),
+    markup: Math.max(0, grandTotal - sectionSum),
+    blankPriceCount: flags.blank.length,
+    proxyPricedCount: flags.proxyPriced.length,
+  };
 }
 
 export async function populateTemplate(
@@ -107,6 +161,26 @@ export async function populateTemplate(
         }
       });
     });
+  }
+
+  // PR82: SUMMARY first — the total is the first thing seen on open,
+  // not a MANHOLES labour subtotal (Keele 2026-12-31 "$26k" report).
+  const summaryWs = workbook.getWorksheet('SUMMARY OF ESTIMATE');
+  if (summaryWs) {
+    // ExcelJS persists sheet order via orderNo, not array position.
+    workbook.worksheets.forEach((ws, i) => {
+      (ws as unknown as { orderNo: number }).orderNo = ws === summaryWs ? 0 : i + 1;
+    });
+    workbook.views = (workbook.views?.length ? workbook.views : [{} as never]).map(
+      (v) => ({ ...v, activeTab: 0 })
+    );
+    if (report) {
+      report.totals = parseSummaryTotals(
+        summaryWs,
+        extraction.templateType === 'LONG' ? 'LONG' : 'SHORT',
+        extraction.manholes.map((m) => m.description)
+      );
+    }
   }
 
   // Write to buffer

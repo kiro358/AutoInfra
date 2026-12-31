@@ -20,7 +20,7 @@ describe('adjustFormulaForRow', () => {
 // ---------------------------------------------------------------------------
 import path from 'path';
 import ExcelJS from 'exceljs';
-import { populateTemplate, parseSizeMm } from './spreadsheet';
+import { populateTemplate, parseSizeMm, parseSummaryTotals, type PopulateReport } from './spreadsheet';
 import { priceTakeoff } from './costing-rules';
 import { TEMPLATE_LAYOUT, DEFAULT_PARAMS, TemplateType } from './constants';
 import { ExtractionResult, GlobalParams, TakeoffFacts, StructureFact, SewerFact } from './types';
@@ -541,5 +541,46 @@ describe('populateTemplate — storm/sanitary sections', () => {
     expect(val(wb, 'MANHOLES (3)', 'B45')).toBe('STMH 107');
     expect(val(wb, 'MANHOLES (3)', 'B46')).toBe('SANITARY');
     expect(ex.warnings.some((w) => /3 of 110 structures did not fit the LONG template \(max 107\)/.test(w))).toBe(true);
+  });
+});
+
+describe('PR82 total discoverability', () => {
+  it('SUMMARY is the first sheet and report.totals matches its cached grand total', async () => {
+    const ex = priceTakeoff(facts({
+      structures: [st('MH1'), st('CULTEC 150XLHD'), st('JF 4'), st('VALVE CHAMBER')],
+      sewers: [1, 2, 3].map(run),
+    }));
+    const report: PopulateReport = { summaryCells: {}, summaryErrors: [] };
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load((await populateTemplate(ex, PARAMS, report)) as unknown as ArrayBuffer);
+    expect(wb.worksheets[0].name).toBe('SUMMARY OF ESTIMATE');
+    expect(report.totals).toBeTruthy();
+    const m14 = val(wb, 'SUMMARY OF ESTIMATE', 'M14') as { result?: number } | number;
+    const cached = typeof m14 === 'number' ? m14 : m14.result;
+    expect(report.totals!.grandTotal).toBeCloseTo(cached!, 2);
+    const bridge = report.totals!.sections.reduce((a, b) => a + b.total, 0) + report.totals!.markup;
+    expect(bridge).toBeCloseTo(report.totals!.grandTotal, 1);
+    expect(report.totals!.blankPriceCount).toBe(1); // CULTEC only
+    expect(report.totals!.proxyPricedCount).toBe(2); // JF + valve chamber
+  });
+});
+
+describe('PR82 parseSummaryTotals LONG', () => {
+  it('grand includes markup row; bridge + markup = grand', async () => {
+    const wb = await loadTemplate('LONG');
+    const ws = wb.getWorksheet('SUMMARY OF ESTIMATE')!;
+    // Simulate recalc cached values: sections Q10..Q18, TOTALS Q19, grand Q25.
+    const set = (ref: string, n: number) => { ws.getCell(ref).value = { formula: '1', result: n } as never; };
+    set('Q10', 100); set('Q14', 50); set('Q17', 25); set('Q19', 175); set('Q25', 192.5);
+    const totals = parseSummaryTotals(ws, 'LONG', ['CULTEC X', 'BFP 1']);
+    expect(totals?.grandTotal).toBe(192.5);
+    expect(totals?.markup).toBeCloseTo(17.5, 5);
+    expect(totals?.sections).toEqual([
+      { label: 'SEWER', total: 100 },
+      { label: 'MANHOLES', total: 50 },
+      { label: 'WATERMAIN', total: 25 },
+    ]);
+    expect(totals?.blankPriceCount).toBe(1);
+    expect(totals?.proxyPricedCount).toBe(1);
   });
 });

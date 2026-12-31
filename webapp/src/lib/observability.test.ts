@@ -106,6 +106,8 @@ describe('debug bundle', () => {
         templateType: 'LONG',
         manholes: [
           { description: 'CULTEC 150XLHD' },
+          { description: 'JF 4' },
+          { description: 'VALVE CHAMBER' },
           { description: 'MH 1' },
         ],
         catchbasins: {},
@@ -140,6 +142,7 @@ describe('debug bundle', () => {
     expect(bundle.stageTimings.map((t) => t.stage)).toEqual(['extracting', 'pricing']);
     expect(bundle.transcript?.[0].blocks[0][0]).toBe('MH 1');
     expect(bundle.pricing?.blankPriceRows.map((r) => r.description)).toEqual(['CULTEC 150XLHD']);
+    expect(bundle.pricing?.proxyPricedRows.map((r) => r.description)).toEqual(['JF 4', 'VALVE CHAMBER']);
     expect(bundle.workbook.summaryCells.J30).toBe(142429);
     expect(bundle.modelUsage.estimate.totalEstimatedUsd).not.toBeNull();
     expect(bundle.specialists.killSwitches['S11-chamber-ogs'].killSwitchEnv).toBe('DISABLE_CHAMBER_OGS');

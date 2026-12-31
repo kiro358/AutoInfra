@@ -29,6 +29,7 @@
  */
 import { AsyncLocalStorage } from 'async_hooks';
 import { SPECIALIST_REGISTRY, isSpecialistDisabled } from './specialists';
+import { chamberPriceFlags } from './chamber-ogs';
 import type {
   ExtractionResult,
   ModelUsageBucket,
@@ -311,6 +312,8 @@ export interface DebugBundle {
     warnings: string[];
     /** Rows that carry no price, with the reason the bundle can prove. */
     blankPriceRows: { description: string; reason: string }[];
+    /** JF/valve/BFP priced as regular manholes — NOT blank (PR82). */
+    proxyPricedRows: { description: string; reason: string }[];
     entityCounts: {
       manholes: number;
       sewers: number;
@@ -360,13 +363,15 @@ export function buildDebugBundle(input: {
       ? { ...t, endedAt: new Date(now).toISOString(), durationMs: now - Date.parse(t.startedAt) }
       : t
   );
-  const blankPriceRows = (extraction?.manholes ?? [])
-    .filter((m) => /CHAMBER|CULTEC|JELLYFISH|\bJF\b|BFP|OGS/i.test(m.description))
-    .map((m) => ({
-      description: m.description,
-      reason:
-        'chamber/OGS row: supplier-quoted per SME policy — blank price + withheld question unless a proxy rule priced it (see pricing.withheld)',
-    }));
+  const priceFlags = chamberPriceFlags((extraction?.manholes ?? []).map((m) => m.description));
+  const blankPriceRows = priceFlags.blank.map((description) => ({
+    description,
+    reason: 'chamber/OGS row: supplier-quoted per SME policy — blank price + withheld question',
+  }));
+  const proxyPricedRows = priceFlags.proxyPriced.map((description) => ({
+    description,
+    reason: 'manhole-proxy priced in CHAMBERS section — confirm supplier price, not blank',
+  }));
   const { transcript, diagnostics, ...factsRest } = facts ?? ({} as TakeoffFacts);
   return {
     schema: 1,
@@ -396,6 +401,7 @@ export function buildDebugBundle(input: {
           withheld: extraction.withheld,
           warnings: extraction.warnings,
           blankPriceRows,
+          proxyPricedRows,
           entityCounts: {
             manholes: extraction.manholes.length,
             sewers: extraction.sewers.length,

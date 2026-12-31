@@ -61,6 +61,8 @@ export interface PersistedJobRecord {
   diagnostic?: string;
   /** PR78 heartbeat: last sign of life at persist time. */
   lastProgressAt?: number;
+  stageSince?: number;
+  heartbeatAt?: number;
   /** True when result.json (+ any blobs) were written for a completed job. */
   hasResult: boolean;
   /** Blob file names under jobs/<id>/ that the result codec split out. */
@@ -275,6 +277,8 @@ export class JobPersistence<R = unknown> implements JobPersistencePort<R> {
       failureKind: job.failureKind,
       diagnostic: job.diagnostic,
       lastProgressAt: job.lastProgressAt,
+      stageSince: job.stageSince,
+      heartbeatAt: job.heartbeatAt,
       result: job.result,
     };
     const prev = this.chains.get(snapshot.id) ?? Promise.resolve();
@@ -339,6 +343,8 @@ export class JobPersistence<R = unknown> implements JobPersistencePort<R> {
       failureKind: job.failureKind,
       diagnostic: job.diagnostic,
       lastProgressAt: job.lastProgressAt,
+      stageSince: job.stageSince,
+      heartbeatAt: job.heartbeatAt,
       hasResult: job.status === 'completed' && job.result !== undefined,
       resultBlobs,
     };
@@ -373,6 +379,8 @@ export class JobPersistence<R = unknown> implements JobPersistencePort<R> {
       failureKind: record.failureKind,
       diagnostic: record.diagnostic,
       lastProgressAt: record.lastProgressAt,
+      stageSince: record.stageSince,
+      heartbeatAt: record.heartbeatAt,
     };
     if (record.status === 'completed') {
       if (!record.hasResult) {

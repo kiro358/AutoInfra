@@ -171,8 +171,10 @@ describe('populateTemplate — row capacity', () => {
     expect(val(wb, 'SEWERS (1)', 'B54')).toBe('MH 41-MH 42');
     expect(val(wb, 'SEWERS (1)', 'B55')).toBeNull();
     expect(val(wb, 'SEWERS (2)', 'B14')).toBe('MH 42-MH 43');
-    // LONG has no template fee rows, so ours are appended after the runs
-    expect(String(val(wb, 'SEWERS (2)', 'B18'))).toContain('VIDEO');
+    // LONG has no template fee rows, so ours are appended after the runs,
+    // behind the PR85 blank separator row (runs end B17, blank B18).
+    expect(val(wb, 'SEWERS (2)', 'B18')).toBeNull();
+    expect(String(val(wb, 'SEWERS (2)', 'B19'))).toContain('VIDEO');
   });
 
   it('SHORT run rows stop before the template fee rows (38 fits, 39 goes LONG)', async () => {
@@ -191,7 +193,9 @@ describe('populateTemplate — watermain', () => {
   it('SHORT: runs from row 13, specials from row 24', async () => {
     const { ex, wb } = await build(facts({ watermain: [wm(200)], watermainSpecials: [{ specialName: 'TEE', quantity: 2 }] }));
     expect(ex.templateType).toBe('SHORT');
-    expect(val(wb, 'WATERMAIN (1)', 'B13')).toBe('200mm PVC');
+    expect(val(wb, 'WATERMAIN (1)', 'B13')).toBeNull(); // PR85: blank col-B pipe label (desired census)
+    expect(val(wb, 'WATERMAIN (1)', 'C13')).toBe(50);
+    expect(val(wb, 'WATERMAIN (1)', 'D13')).toBe(200);
     expect(val(wb, 'WATERMAIN (1)', 'B24')).toBe('TEE');
   });
 
@@ -205,7 +209,8 @@ describe('populateTemplate — watermain', () => {
     );
     expect(ex.templateType).toBe('LONG');
     expect(val(wb, 'WATERMAIN (1)', 'B13')).toBeNull();
-    expect(val(wb, 'WATERMAIN (1)', 'B14')).toBe('200mm PVC');
+    expect(val(wb, 'WATERMAIN (1)', 'B14')).toBeNull(); // PR85 blank pipe label
+    expect(val(wb, 'WATERMAIN (1)', 'D14')).toBe(200);
     expect(val(wb, 'WATERMAIN (1)', 'C14')).toBe(50);
     expect(val(wb, 'WATERMAIN (1)', 'B24')).toBeNull();
     expect(val(wb, 'WATERMAIN (1)', 'B25')).toBe('TEE');
@@ -287,9 +292,13 @@ describe('populateTemplate — 460 Bayly St E regressions', () => {
       { ...st('MH 100'), diameter: 2400 },
       { ...st('902 HD'), topElevation: null, lowInvert: null, structureType: 'CHAMBER' },
     ] }));
-    expect(val(wb, 'MANHOLES (1)', 'L11')).toBe(2400);
-    expect(val(wb, 'MANHOLES (1)', 'B12')).toBe('902 HD');
-    expect(val(wb, 'MANHOLES (1)', 'L12')).not.toBe(1200);
+    // PR85 order: extras/chambers block, blank, UNSPECIFIED, then MH 100.
+    expect(val(wb, 'MANHOLES (1)', 'B11')).toBe('902 HD');
+    expect(val(wb, 'MANHOLES (1)', 'L11')).not.toBe(1200);
+    expect(val(wb, 'MANHOLES (1)', 'B12')).toBeNull();
+    expect(val(wb, 'MANHOLES (1)', 'B13')).toBe('UNSPECIFIED');
+    expect(val(wb, 'MANHOLES (1)', 'B14')).toBe('MH 100');
+    expect(val(wb, 'MANHOLES (1)', 'L14')).toBe(2400);
   });
 });
 
@@ -463,11 +472,12 @@ describe('populateTemplate — storm/sanitary sections', () => {
       sewers: [dimRun('10m-300mm STM'), dimRun('20m-200mm SAN', 20, 200), dimRun('5m-150mm', 5, 150)],
     }));
     expect(ex.templateType).toBe('SHORT');
-    expect(colB(wb, 'MANHOLES (1)', 10, 16)).toEqual([
-      'STORM', 'STMH 1', 'SANITARY', 'SAN MH 1', 'UNSPECIFIED', 'MH 7', null,
+    // PR85: no STORM header on MANHOLES; blank separators between blocks.
+    expect(colB(wb, 'MANHOLES (1)', 10, 17)).toEqual([
+      null, 'STMH 1', null, 'SANITARY', 'SAN MH 1', null, 'UNSPECIFIED', 'MH 7',
     ]);
-    expect(colB(wb, 'SEWERS (1)', 13, 19)).toEqual([
-      'STORM:', '10m-300mm STM', 'SANITARY', '20m-200mm SAN', 'UNSPECIFIED', '5m-150mm', null,
+    expect(colB(wb, 'SEWERS (1)', 13, 20)).toEqual([
+      'STORM:', '10m-300mm STM', null, 'SANITARY', '20m-200mm SAN', null, 'UNSPECIFIED', '5m-150mm',
     ]);
   });
 
@@ -497,8 +507,8 @@ describe('populateTemplate — storm/sanitary sections', () => {
       structures: [st('STMH 1'), st('SAN MH 1')],
       sewers: [dimRun('10m-300mm STM'), dimRun('20m-200mm SAN', 20, 200)],
     }));
-    expect(colB(wb, 'MANHOLES (1)', 10, 14)).toEqual(['STORM', 'STMH 1', 'SANITARY', 'SAN MH 1', null]);
-    expect(colB(wb, 'SEWERS (1)', 13, 17)).toEqual(['STORM:', '10m-300mm STM', 'SANITARY', '20m-200mm SAN', null]);
+    expect(colB(wb, 'MANHOLES (1)', 10, 14)).toEqual([null, 'STMH 1', null, 'SANITARY', 'SAN MH 1']);
+    expect(colB(wb, 'SEWERS (1)', 13, 17)).toEqual(['STORM:', '10m-300mm STM', null, 'SANITARY', '20m-200mm SAN']);
     expect(ex.warnings.join(' ')).not.toMatch(/could not be classed/);
     expect(auditText(wb)).not.toContain('STORM / SANITARY SEPARATION');
   });
@@ -506,7 +516,7 @@ describe('populateTemplate — storm/sanitary sections', () => {
   it('counts headings in the SHORT fit test: 36 two-system structures go LONG rather than lose a row', async () => {
     const structures = [...Array.from({ length: 35 }, (_, i) => st(`STMH ${i + 1}`)), st('SAN MH 1')];
     const { ex, wb } = await build(facts({ structures }));
-    expect(ex.templateType).toBe('LONG'); // 36 items + 1 in-flow heading > SHORT's 36 rows
+    expect(ex.templateType).toBe('LONG'); // 36 items + blank separator + heading > SHORT's 36 rows
     expect(ex.warnings.join(' ')).not.toMatch(/did not fit/);
     expect(val(wb, 'MANHOLES (1)', 'B45')).toBe('STMH 35');
     // Orphan rule: the SANITARY heading would sit alone on sheet 1's last row,
@@ -519,8 +529,9 @@ describe('populateTemplate — storm/sanitary sections', () => {
   it('repeats the heading in the header row when a section continues onto the next sheet (LONG)', async () => {
     const structures = Array.from({ length: 40 }, (_, i) => st(`STMH ${i + 1}`));
     const { wb } = await build(facts({ structures }));
-    expect(val(wb, 'MANHOLES (1)', 'B10')).toBe('STORM');
-    expect(val(wb, 'MANHOLES (2)', 'B10')).toBe('STORM');
+    // PR85: storm block carries no header, even on continuation sheets.
+    expect(val(wb, 'MANHOLES (1)', 'B10')).toBeNull();
+    expect(val(wb, 'MANHOLES (2)', 'B10')).toBeNull();
     expect(val(wb, 'MANHOLES (2)', 'B11')).toBe('STMH 37');
 
     const runs = await build(facts({ sewers: Array.from({ length: 45 }, () => dimRun('10m-300mm STM')) }));
@@ -539,6 +550,9 @@ describe('populateTemplate — storm/sanitary sections', () => {
     ];
     const { ex, wb } = await build(facts({ structures }));
     expect(val(wb, 'MANHOLES (3)', 'B45')).toBe('STMH 107');
+    // PR85 capacity-aware separator is dropped when tight, so the
+    // SANITARY heading takes the last slot and its structures are
+    // counted as dropped (never silently).
     expect(val(wb, 'MANHOLES (3)', 'B46')).toBe('SANITARY');
     expect(ex.warnings.some((w) => /3 of 110 structures did not fit the LONG template \(max 107\)/.test(w))).toBe(true);
   });
@@ -582,5 +596,42 @@ describe('PR82 parseSummaryTotals LONG', () => {
     ]);
     expect(totals?.blankPriceCount).toBe(1);
     expect(totals?.proxyPricedCount).toBe(1);
+  });
+});
+
+describe('PR85 grouping (desired-sheet census)', () => {
+  it('MANHOLES: storm (no header) / blank / extras-chambers / blank / SANITARY / san / UNSPECIFIED last', async () => {
+    const { wb } = await build(facts({
+      structures: [
+        st('MH 7'), st('SAN MH 1'), st('JF 4'), st('STMH 2'),
+        { ...st('CULTEC 150XLHD'), structureType: 'CHAMBER' }, st('VALVE CHAMBER'), st('STMH 1'),
+      ],
+    }));
+    expect(colB(wb, 'MANHOLES (1)', 10, 21)).toEqual([
+      null, 'STMH 2', 'STMH 1', null, 'JF 4', 'CULTEC 150XLHD', 'VALVE CHAMBER',
+      null, 'SANITARY', 'SAN MH 1', null, 'UNSPECIFIED',
+    ]);
+    expect(val(wb, 'MANHOLES (1)', 'B22')).toBe('MH 7');
+    // Separator rows are numeric-free (template SUMs unchanged).
+    for (const r of [13, 17, 20]) {
+      expect(val(wb, 'MANHOLES (1)', `C${r}`)).toBeNull();
+      expect(val(wb, 'MANHOLES (1)', `D${r}`)).toBeNull();
+      expect(val(wb, 'MANHOLES (1)', `H${r}`)).toBeNull();
+    }
+  });
+
+  it('WATERMAIN specials grouped diameter-desc then type', async () => {
+    const { wb } = await build(facts({
+      watermain: [{ sizeAndType: '150mm', length: 43, pipeDiameter: 150, ocSc: 1.1, avgCover: 1.8 }],
+      watermainSpecials: [
+        { specialName: '50*90 BEND', quantity: 4 },
+        { specialName: '150*50 TEE', quantity: 1 },
+        { specialName: '300*150 T.S.,T.V.,B.', quantity: 1 },
+        { specialName: '150*90 BEND', quantity: 3 },
+      ],
+    }));
+    expect(colB(wb, 'WATERMAIN (1)', 24, 27)).toEqual([
+      '300*150 T.S.,T.V.,B.', '150*50 TEE', '150*90 BEND', '50*90 BEND',
+    ]);
   });
 });

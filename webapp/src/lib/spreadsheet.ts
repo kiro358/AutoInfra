@@ -4,6 +4,7 @@ import { ExtractionResult, GlobalParams, WithheldItem, WorkbookTotals } from './
 import { DEFAULT_PARAMS, TEMPLATE_LAYOUT, RowBlock, blockCapacity } from './constants';
 import { standardFeeKind } from './costing-rules';
 import { classifySystems, groupBySystem, SystemClassification } from './system-classification';
+import { endpointTokens } from './run-depth';
 import { chamberPriceFlags, isManholeProxyChamber } from './chamber-ogs';
 import { recalculateWorkbook } from './formula-evaluator';
 
@@ -272,7 +273,7 @@ function addAuditSheet(
       ws.getCell(`A${row++}`).value =
         `Chamber/OGS (S11): ${s11.detail?.formed ?? 0} formed, ${s11.detail?.enriched ?? 0} enriched, ` +
         `${s11.detail?.suspect ?? 0} suspect mention(s) recorded only — JF/valve/BFP rows are ` +
-        `manhole-proxy priced in the separate CHAMBERS section (flagged); other chamber rows ` +
+        `manhole-proxy priced in the MANHOLES extras block after the storm structures (flagged); other chamber rows ` +
         `carry no price, enter supplier prices (see withheld questions).`;
     }
     const fmtCounts = (c: { structures: number; sewers: number; watermain: number; catchbasins: number }) =>
@@ -304,7 +305,7 @@ function addAuditSheet(
     const chamberRows = extraction.manholes.filter((m) => (m.structureType === 'CHAMBER' || m.structureType === 'OGS') && !isManholeProxyChamber(m.description));
     if (chamberRows.length > 0) unpriced.push(`MANHOLES: ${chamberRows.length} chamber/OGS row(s) blank-price (supplier price required): ${chamberRows.map((m) => m.description).join(', ')}`);
     const proxyRows = extraction.manholes.filter((m) => isManholeProxyChamber(m.description));
-    if (proxyRows.length > 0) unpriced.push(`CHAMBERS: ${proxyRows.length} row(s) priced as regular manholes (PROXY — confirm supplier price): ${proxyRows.map((m) => m.description).join(', ')}`);
+    if (proxyRows.length > 0) unpriced.push(`MANHOLES extras: ${proxyRows.length} row(s) priced as regular manholes (MANHOLE-PROXY — confirm supplier price): ${proxyRows.map((m) => m.description).join(', ')}`);
     const noDepth = extraction.manholes.filter((m) => m.structureType !== 'CHAMBER' && m.structureType !== 'OGS' && !(m.depth != null && m.depth > 0));
     if (noDepth.length > 0) unpriced.push(`MANHOLES: ${noDepth.length} structure(s) with no depth — precast not priced: ${noDepth.map((m) => m.description).join(', ')}`);
     const blankWm = extraction.watermain.filter((w) => !(w.length > 0));
@@ -421,6 +422,56 @@ function warnOverflow(extraction: ExtractionResult, what: string, total: number,
 interface BlockSection<T> {
   heading: string | null;
   items: T[];
+  /** PR85: one blank, numeric-free separator row before this section
+   *  (desired-sheet block separation without a heading interrupting). */
+  separatorBefore?: boolean;
+}
+
+/**
+ * PR85 network traversal order for sewer runs: desired sheets walk the
+ * network from the outlet/control end through branches, not capture
+ * order and not diameter order. Deterministic DFS over the endpoint
+ * graph (edges in capture order; start at control/outlet/degree-1
+ * nodes in first-appearance order, then any unvisited component).
+ * Runs whose labels name no endpoints keep capture order after the
+ * traversed runs; with fewer than two endpoint-named runs the input
+ * order is returned unchanged (capture-order fallback).
+ */
+export function traversalOrder<T extends { runLabel: string }>(items: readonly T[]): T[] {
+  const tokens = items.map((it) => endpointTokens(it.runLabel));
+  if (tokens.filter((t) => t.length > 0).length < 2) return [...items];
+  const adjacency = new Map<string, number[]>();
+  const nodeOrder: string[] = [];
+  tokens.forEach((ts, i) => {
+    for (const t of ts) {
+      if (!adjacency.has(t)) { adjacency.set(t, []); nodeOrder.push(t); }
+      adjacency.get(t)!.push(i);
+    }
+  });
+  const emitted = new Array<boolean>(items.length).fill(false);
+  const out: T[] = [];
+  const visit = (node: string) => {
+    for (const i of adjacency.get(node) ?? []) {
+      if (emitted[i]) continue;
+      emitted[i] = true;
+      out.push(items[i]);
+      for (const t of tokens[i]) if (t !== node) visit(t);
+    }
+  };
+  const controlNodes: string[] = [];
+  items.forEach((it, i) => {
+    if (/\b(CTL|CTRL|CONTROL|OUTLET)\b|\bPL\b/.test(it.runLabel.toUpperCase())) {
+      tokens[i].forEach((t) => { if (!controlNodes.includes(t)) controlNodes.push(t); });
+    }
+  });
+  const starts = [
+    ...controlNodes,
+    ...nodeOrder.filter((n) => (adjacency.get(n) ?? []).length === 1),
+    ...nodeOrder,
+  ];
+  for (const n of starts) visit(n);
+  items.forEach((it, i) => { if (!emitted[i]) out.push(it); });
+  return out;
 }
 
 interface BlockPlan<T> {
@@ -460,15 +511,38 @@ function planSections<T>(
   let totalItems = 0;
   let slot = 0;
 
-  for (const section of sections) {
+  const allItems = sections.reduce((a, sec) => a + sec.items.length, 0);
+  let itemsSeen = 0;
+  sections.forEach((section, sectionIdx) => {
     totalItems += section.items.length;
+    // Capacity-aware separator: a blank row is presentation, an entity
+    // is money — when the block is tight the separator is dropped
+    // (never the entity, and never a SHORT->LONG template switch with
+    // its different pricing; Project Crimson cached A/B, PR85).
+    const remainingItems = allItems - itemsSeen;
+    const remainingHeadings = sections
+      .slice(sectionIdx)
+      .filter((sec) => sec.heading && sec.items.length > 0).length;
+    if (
+      section.separatorBefore && section.items.length > 0 && slot > 0 &&
+      slot % perSheet !== 0 && slot + 1 + remainingItems + remainingHeadings <= totalSlots
+    ) {
+      // Blank separator slot: numeric-free, summed as zero by template
+      // totals, never parses back as an entity.
+      if (slot < totalSlots) {
+        cells.push({ sheet: sheets[Math.floor(slot / perSheet)], row: block.firstRow + (slot % perSheet) });
+      }
+      slot++;
+    }
     section.items.forEach((item, i) => {
       let sheetIdx = Math.floor(slot / perSheet);
       let pos = slot % perSheet;
-      if (pos === 0 && section.heading && sheetIdx < sheets.length) {
+      if (pos === 0 && sheetIdx < sheets.length) {
         // This item heads its sheet: the section's heading goes in the header
         // row (section start at a boundary, or continuation from last sheet).
-        headerHeadings.set(sheets[sheetIdx], section.heading);
+        // A heading-less section clears any template pre-fill there
+        // (PR85: no STORM header on MANHOLES).
+        headerHeadings.set(sheets[sheetIdx], section.heading ?? '');
       }
       if (i === 0 && pos !== 0 && section.heading) {
         if (pos === perSheet - 1 && sheetIdx < sheets.length - 1) {
@@ -493,7 +567,8 @@ function planSections<T>(
       }
       slot++;
     });
-  }
+    itemsSeen += section.items.length;
+  });
 
   return { cells, headerHeadings, placedItems, droppedItems: totalItems - placedItems };
 }
@@ -501,7 +576,8 @@ function planSections<T>(
 /** Write a plan's header-row headings and in-flow heading rows (column B only). */
 function writePlanHeadings<T>(block: RowBlock, plan: BlockPlan<T>) {
   for (const [sheet, text] of plan.headerHeadings) {
-    setCellValue(sheet, `B${block.firstRow - 1}`, text);
+    if (text) setCellValue(sheet, `B${block.firstRow - 1}`, text);
+    else sheet.getCell(`B${block.firstRow - 1}`).value = null;
   }
   for (const cell of plan.cells) {
     if (cell.heading) setCellValue(cell.sheet, `B${cell.row}`, cell.heading);
@@ -557,18 +633,22 @@ function fillManholes(
     setCellValue(sheet, 'L7', params.manholes.frameCoverM);
   });
 
-  // Data rows: the template's real formula block only (never the totals row),
-  // grouped into the estimator's STORM / SANITARY sections (unclassed last,
-  // under UNSPECIFIED). Within a section the facts' order is preserved.
+  // PR85 desired-sheet grouping (census: 32/32 corpus workbooks): storm
+  // structures first with NO STORM header, blank separator, extras/
+  // chambers block (JF/valve/BFP proxy-priced + CULTEC/chamber/OGS —
+  // blank separation, no CHAMBERS header interrupting, still never
+  // filed storm/sanitary per PR75), SANITARY header + sanitary, then
+  // UNSPECIFIED last if any. Within a block the facts' order is kept.
   const groups = groupBySystem(extraction.manholes, classification.structureSystems);
-  // PR75: JF/valve/BFP keep separate — never filed storm/sanitary.
-  const proxy = extraction.manholes.filter((m) => isManholeProxyChamber(m.description));
-  const notProxy = (arr: typeof extraction.manholes) => arr.filter((m) => !isManholeProxyChamber(m.description));
+  const isExtras = (m: (typeof extraction.manholes)[number]) =>
+    isManholeProxyChamber(m.description) || m.structureType === 'CHAMBER' || m.structureType === 'OGS';
+  const extras = extraction.manholes.filter(isExtras);
+  const notExtras = (arr: typeof extraction.manholes) => arr.filter((m) => !isExtras(m));
   const plan = planSections(workbook, layout.manholes, [
-    { heading: 'STORM', items: notProxy(groups.storm) },
-    { heading: 'SANITARY', items: notProxy(groups.sanitary) },
-    { heading: 'CHAMBERS — MANHOLE-PROXY PRICED ⚠ CONFIRM SUPPLIER PRICE', items: proxy },
-    { heading: 'UNSPECIFIED', items: notProxy(groups.unspecified) },
+    { heading: null, items: notExtras(groups.storm) },
+    { heading: null, items: extras, separatorBefore: true },
+    { heading: 'SANITARY', items: notExtras(groups.sanitary), separatorBefore: true },
+    { heading: 'UNSPECIFIED', items: notExtras(groups.unspecified), separatorBefore: true },
   ]);
   if (plan.droppedItems > 0) {
     warnOverflow(extraction, 'structures', extraction.manholes.length, plan.placedItems);
@@ -712,11 +792,14 @@ function fillSewers(
   const systemOf = new Map(extraction.sewers.map((s, i) => [s, classification.sewerSystems[i]] as const));
   const runsOnly = runRows.filter((sw) => !sw.isLineItem);
   const groups = groupBySystem(runsOnly, runsOnly.map((sw) => systemOf.get(sw) ?? 'UNKNOWN'));
+  // PR85: STORM: header, runs in network traversal order where the
+  // endpoint graph allows (capture-order fallback), blank, SANITARY,
+  // sanitary runs, UNSPECIFIED if any, blank, fee/line-item tail.
   const plan = planSections(workbook, layout.sewers, [
-    { heading: 'STORM:', items: groups.storm },
-    { heading: 'SANITARY', items: groups.sanitary },
-    { heading: 'UNSPECIFIED', items: groups.unspecified },
-    { heading: null, items: runRows.filter((sw) => sw.isLineItem) },
+    { heading: 'STORM:', items: traversalOrder(groups.storm) },
+    { heading: 'SANITARY', items: traversalOrder(groups.sanitary), separatorBefore: true },
+    { heading: 'UNSPECIFIED', items: traversalOrder(groups.unspecified), separatorBefore: true },
+    { heading: null, items: runRows.filter((sw) => sw.isLineItem), separatorBefore: true },
   ]);
   if (plan.droppedItems > 0) {
     warnOverflow(extraction, 'sewer rows', runRows.length, plan.placedItems);
@@ -790,7 +873,11 @@ function fillWatermain(
     if (!slot) return; // over capacity — reported by warnOverflow above
     const { sheet, row } = slot;
 
-    setCellValue(sheet, `B${row}`, wm.sizeAndType);
+    // PR85 census: desired WM pipe rows carry a blank col-B label
+    // (26/26 corpus sheets) — length + diameter only. Per-leg rows are
+    // NOT fabricated: facts arrive aggregated by diameter (reconcile),
+    // so legs cannot be recovered here without aggregation loss.
+    if (typeof sheet.getCell(`B${row}`).value === 'string') sheet.getCell(`B${row}`).value = null;
     setCellValue(sheet, `C${row}`, wm.length || undefined);
     setCellValue(sheet, `D${row}`, wm.pipeDiameter || undefined);
     setCellValue(sheet, `F${row}`, wm.ocSc);
@@ -827,7 +914,28 @@ function fillWatermain(
       }
       return true;
     });
-    routed.slice(0, spCapacity).forEach((special, idx) => {
+    // PR85 census: specials grouped diameter-descending, then fitting
+    // type (desired Keele: 300 T.S. / valve chamber / BFP / 150 tee /
+    // 150 bend / 50 bend). Stable within a group; structure only.
+    const specialDia = (name: string) => Math.max(0, ...(name.match(/\d+/g) ?? []).map(Number));
+    const typeRank = (name: string) => {
+      const u = name.toUpperCase();
+      if (/T\.S\.|TAPPING|TIE/.test(u)) return 0;
+      if (/VALVE CHAMBER|BFP|BACKFLOW/.test(u)) return 1;
+      if (/TEE/.test(u)) return 2;
+      if (/BEND|ELBOW/.test(u)) return 3;
+      if (/REDUCER/.test(u)) return 4;
+      if (/HYDRANT/.test(u)) return 5;
+      return 6;
+    };
+    const sortedSpecials = routed
+      .map((special, i) => ({ special, i }))
+      .sort((a, b) =>
+        specialDia(b.special.specialName) - specialDia(a.special.specialName) ||
+        typeRank(a.special.specialName) - typeRank(b.special.specialName) ||
+        a.i - b.i)
+      .map(({ special }) => special);
+    sortedSpecials.slice(0, spCapacity).forEach((special, idx) => {
       const row = sp.firstRow + idx;
       setCellValue(spSheet, `B${row}`, special.specialName);
       setCellValue(spSheet, `C${row}`, special.quantity || undefined);

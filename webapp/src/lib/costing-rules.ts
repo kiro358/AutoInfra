@@ -22,7 +22,8 @@ import { snapToMHSize } from './geometry';
 import { isManholeProxyChamber } from './chamber-ogs';
 import { assessConfidence } from './confidence';
 import { TEMPLATE_LAYOUT, blockCapacity, MH_DIAMETERS } from './constants';
-import { classifySystems, nonEmptySectionCount } from './system-classification';
+import { classifySystems } from './system-classification';
+import { deriveRunDepth } from './run-depth';
 
 export interface CostingRules {
   /** Per-structure material/labor surcharges, matched by token in the description. */
@@ -193,6 +194,8 @@ function getCleanMHTokens(label: string): string[] {
  *  without changing fact identity/scoring upstream. */
 export function displayLabel(label: string): string {
   return (label || '')
+    // PR85: desired-sheet insulated suffix style "A-B /INS.".
+    .replace(/\s*\/\s*INS\.?\s*$/i, ' /INS.')
     .replace(/\b(DDICB|DCBMH|DICB|CBMH|DCB|STMH|SANMH|MHTEE|OCS|FES|CB|MH|HS|HW|OS|JF|EF)(\d)/g, '$1 $2')
     .replace(/\s+/g, ' ')
     .trim();
@@ -214,22 +217,22 @@ export function priceTakeoff(
   // were always applied; they just stop being silent.
   const withheld: WithheldItem[] = [...(facts.withheld ?? [])];
 
-  // PR72 SME conventions: run depth populated (desired-sheet 1.5m pattern
-  // when unstated) and V/|| = 1.1 native backfill. Recorded once, not per
-  // run, so the AUDIT sheet states the convention without flooding it.
-  const sewerDepthDefaulted = facts.sewers.filter((s) => !s.isLineItem && s.depth == null).length;
-  if (sewerDepthDefaulted > 0) {
-    withheld.push({
-      entity: 'Sewer runs', field: 'depth', kind: 'defaulted',
-      question: `Run depth not stated for ${sewerDepthDefaulted} sewer run(s) — the desired-sheet default 1.5m was priced so trench/labour calculate. Confirm depths (insulation upvert<1.2m check needs them).`,
-      defaultApplied: { value: 1.5, source: 'SME/desired-sheet convention default (PR72)' },
-    });
+  // PR72 SME convention: V/|| = 1.1 native backfill, recorded once.
+  // PR85 run depth: derived per run from endpoint structures where the
+  // label names them (run-depth.ts — mean endpoint pipe depth, nearest
+  // 0.1m; corpus MAE 0.114 excl. chamber endpoints); the PR72 flat
+  // 1.5m remains only as the flagged fallback for runs whose endpoints
+  // cannot be resolved (dimension-only labels, ambiguous tokens,
+  // chamber-only ends). No 1.5m floor on derived depths: tested
+  // against the corpus and it worsened the fit (INS MAE 0.202->0.250).
+  if (facts.sewers.some((s) => !s.isLineItem)) {
     withheld.push({
       entity: 'Sewer runs', field: 'ocSc', kind: 'defaulted',
       question: 'V/|| backfill factor priced at 1.1 native backfill for every run (SME default; soil report governs in reality).',
       defaultApplied: { value: 1.1, source: 'SME convention default (PR72)' },
     });
   }
+  let sewerDepthDefaulted = 0;
 
   // --- Sewers first (manhole diameters depend on connected pipe sizes) ---
   const sewers: SewerRun[] = facts.sewers.map((s, i) => {
@@ -276,6 +279,24 @@ export function priceTakeoff(
         });
       }
     }
+    // PR85 depth: stated wins; else derive from endpoint structures;
+    // else the flagged 1.5m fallback. Provenance recorded per run.
+    let depth = s.depth;
+    if (depth == null && !s.isLineItem) {
+      const derived = deriveRunDepth(s.runLabel, facts.structures);
+      const entity = displayLabel(s.runLabel) || `Sewer run ${i + 1}`;
+      if (derived) {
+        depth = derived.depth;
+        withheld.push({
+          entity, field: 'depth', kind: 'derived',
+          question: `Run depth not stated; derived as the mean endpoint pipe depth (${derived.endpoints.map((e, k) => `${displayLabel(e)} ${derived.endpointDepths[k].toFixed(2)}m`).join(', ')}) rounded to nearest 0.1m${derived.endpoints.length === 1 ? ' — single endpoint only, other end unresolved' : ''}. Confirm.`,
+          defaultApplied: { value: derived.depth, source: 'derived: mean endpoint pipe depth (rim - low invert; CBMH sump excluded), nearest 0.1m (PR85)' },
+        });
+      } else {
+        depth = 1.5;
+        sewerDepthDefaulted++;
+      }
+    }
     return {
       item: i + 1,
       runLabel: displayLabel(s.runLabel),
@@ -284,7 +305,7 @@ export function priceTakeoff(
       typeClass,
       slope: s.slope,
       ocSc: 1.1,
-      depth: s.depth ?? (s.isLineItem ? null : 1.5),
+      depth: s.isLineItem ? s.depth : depth,
       addMaterials,
       addLE,
       isLineItem: s.isLineItem,
@@ -292,6 +313,14 @@ export function priceTakeoff(
       source: s.source,
     };
   });
+
+  if (sewerDepthDefaulted > 0) {
+    withheld.push({
+      entity: 'Sewer runs', field: 'depth', kind: 'defaulted',
+      question: `Run depth could not be derived for ${sewerDepthDefaulted} sewer run(s) (endpoints not named/resolvable on the label) — the desired-sheet default 1.5m was priced so trench/labour calculate. Confirm depths (insulation upvert<1.2m check needs them).`,
+      defaultApplied: { value: 1.5, source: 'SME/desired-sheet convention default (PR72), PR85 fallback only' },
+    });
+  }
 
   const connectedSewerDiameters = (mhDesc: string): number[] => {
     const normalizedMH = (mhDesc || '').trim().toUpperCase().replace(/\s+/g, '');
@@ -658,24 +687,45 @@ export function priceTakeoff(
     projectName: facts.projectName,
     jobNumber: facts.jobNumber,
     date: facts.date,
-    // The workbook groups manholes / sewer runs into headed storm/sanitary
-    // sections (spreadsheet.ts); each section after the first can consume one
-    // heading row of the block, so the SHORT fit test counts sections too —
-    // otherwise a two-system job that exactly filled SHORT would lose its
-    // last row(s) to headings. (Bound: a section's heading costs at most one
-    // slot; a section heading a sheet costs none.)
+    // PR85 layout (spreadsheet.ts): MANHOLES = storm block (no header) /
+    // blank / extras-chambers block / SANITARY heading / sanitary /
+    // UNSPECIFIED heading; SEWERS = STORM: header / blank / SANITARY /
+    // blank / UNSPECIFIED / blank / fee tail. Each blank separator and
+    // each mid-sheet heading can consume one block slot, so the SHORT
+    // fit test counts them (conservative bound: a separator/heading at
+    // a sheet top costs none) — otherwise a job that exactly filled
+    // SHORT would lose its last row(s) to separators.
     templateType: (() => {
       const cls = classifySystems(manholes, sewers);
       const sewerFitIdx = sewers
         .map((s, i) => ({ s, i }))
         .filter(({ s }) => !(s.isLineItem && standardFeeKind(s.runLabel)));
-      const sewerSections = nonEmptySectionCount(
-        sewerFitIdx.filter(({ s }) => !s.isLineItem).map(({ i }) => cls.sewerSystems[i])
+      const runSystems = sewerFitIdx.filter(({ s }) => !s.isLineItem).map(({ i }) => cls.sewerSystems[i]);
+      // Separator/heading slots only for sections after the first
+      // non-empty one (a first section's heading sits in the header row
+      // and its separator is skipped).
+      const afterFirst = (present: boolean[], costs: number[]) => {
+        let seen = false, extra = 0;
+        present.forEach((p, i) => { if (p) { if (seen) extra += costs[i]; seen = true; } });
+        return extra;
+      };
+      const sewerExtra = afterFirst(
+        [runSystems.includes('STORM'), runSystems.includes('SAN'), runSystems.includes('UNKNOWN'),
+         sewerFitIdx.some(({ s }) => s.isLineItem)],
+        [0, 1, 1, 0] // headings only; blank separators are capacity-aware in planSections
       );
-      const structSections = nonEmptySectionCount(cls.structureSystems);
+      const isExtras = (m: Manhole) =>
+        isManholeProxyChamber(m.description) || m.structureType === 'CHAMBER' || m.structureType === 'OGS';
+      const structExtra = afterFirst(
+        [manholes.some((m, i) => !isExtras(m) && cls.structureSystems[i] === 'STORM'),
+         manholes.some(isExtras),
+         manholes.some((m, i) => !isExtras(m) && cls.structureSystems[i] === 'SAN'),
+         manholes.some((m, i) => !isExtras(m) && cls.structureSystems[i] === 'UNKNOWN')],
+        [0, 0, 1, 1] // headings only; blank separators are capacity-aware in planSections
+      );
       return determineTemplateType(
-        sewerFitIdx.length + Math.max(0, sewerSections - 1),
-        manholes.length + Math.max(0, structSections - 1),
+        sewerFitIdx.length + sewerExtra,
+        manholes.length + structExtra,
         watermain.length
       );
     })(),

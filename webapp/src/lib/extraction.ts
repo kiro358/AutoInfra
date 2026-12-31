@@ -27,7 +27,9 @@ import { getSinglePassPrompt, getPageLocatorPrompt, getImageOnlyRecheckPrompt, g
 import { renderTilesFlat, renderTilesFlatDetailed, renderPageThumbnails, measureDrawnContent, IMAGE_MIME, type DrawnContentStat } from './rasterize';
 import {
   resolveBatchConcurrency, isWmGeometryRouteBEnabled, isBlankTileSkipDisabled,
-  planBlankBatchSkips, type CallTiming,
+  planBlankBatchSkips, isTranscriptCacheDisabled, isPerPageRoutingDisabled,
+  transcriptCacheKeyMaterial, planPageBatches, isValidCachedTranscript,
+  BLANK_TILE_INK_MAX_FRACTION, type CallTiming,
 } from './perf-wins';
 import { normalizeLabel, runSignature } from './compare-facts';
 import { assembleTranscriptTakeoff } from './transcript-takeoff';
@@ -2071,6 +2073,57 @@ async function extractFromPDFInner(
         return { page: p, planned: d ? tilesNeededPerPage(d.width, d.height, dpiByPage.get(p) ?? TILE_DPI) : 0 };
       });
 
+      // PR87 per-page routing: in a raster-routed job only zero-text
+      // pages need Hydrogen; text pages transcribe on the configured
+      // lite model (their pre-PR80 class). Kill: DISABLE_PER_PAGE_ROUTING.
+      const perPageRouting = !!rasterRouting?.routed && !isPerPageRoutingDisabled();
+      const zeroTextSet = new Set(rasterRouting?.zeroTextPages ?? []);
+      const modelByPage: Record<number, string> = {};
+      for (const pg of pages) {
+        modelByPage[pg] = perPageRouting && !zeroTextSet.has(pg)
+          ? ROLE_MODELS.transcription : jobModels.transcription;
+      }
+      // PR87 transcript cache: repeat submission of the same PDF+pages+
+      // models+dpi+prompt replays the transcript, skipping render,
+      // upload and every transcription call. Transcript only (no PDF,
+      // D4 stands); same bucket that already caches tiles. Only clean
+      // transcripts are stored (no missing/degenerate tiles), hits are
+      // loud, kill: DISABLE_TRANSCRIPT_CACHE.
+      const BATCH_TILES_EARLY = Number(process.env.BATCH_TILES) || 16;
+      const cacheKeyMaterial = transcriptCacheKeyMaterial({
+        sourceHash, pages,
+        dpiByPage: Object.fromEntries(pages.map(pg => [pg, dpiByPage.get(pg) ?? TILE_DPI])),
+        modelByPage, batchTiles: BATCH_TILES_EARLY,
+        promptHash: crypto.createHash('sha256').update(getTranscriptionPrompt(1, 0)).digest('hex').slice(0, 16),
+        version: 1,
+      });
+      const transcriptCacheFile = useVertex && !isTranscriptCacheDisabled()
+        ? storage.bucket(BUCKET_NAME).file(
+            `transcript-cache/${crypto.createHash('sha256').update(cacheKeyMaterial).digest('hex')}.json`)
+        : null;
+      if (transcriptCacheFile) {
+        try {
+          const [exists] = await transcriptCacheFile.exists();
+          if (exists) {
+            const [buf] = await transcriptCacheFile.download();
+            const cached = JSON.parse(buf.toString('utf8'));
+            if (isValidCachedTranscript(cached?.tiles)) {
+              console.log(`      [extraction.ts] Transcript cache HIT: ${cached.tiles.length} tile(s) replayed, render+transcription skipped.`);
+              logEvent('INFO', 'extraction.transcript_cache_hit', { tiles: cached.tiles.length, pages });
+              tileAcc.rendered = cached.tiles.length;
+              tileAcc.uploaded = cached.tiles.length;
+              tileAcc.transcribed = cached.tiles.length;
+              tileAcc.blocks = cached.tiles.reduce((a: number, t: any) => a + t.blocks.length, 0);
+              tileAcc.perPageRendered = deriveRenderedPerPage(tileAcc.plannedPages, PER_PAGE, maxTilesTotal, cached.tiles.length);
+              return cached.tiles;
+            }
+            console.warn('      [extraction.ts] Transcript cache entry invalid; ignoring.');
+          }
+        } catch (e: any) {
+          console.warn(`      [extraction.ts] Transcript cache read failed (${e.message}); transcribing fresh.`);
+        }
+      }
+
       let tiles: Buffer[] = [];
       let inkFractions: number[] = [];
       try {
@@ -2089,15 +2142,25 @@ async function extractFromPDFInner(
         return [];
       }
 
-      const tileParts = await uploadTiles(tiles);
-      tileAcc.uploaded = tileParts.length;
-      cost.tiles += tileParts.length;
-      console.log(`      [extraction.ts] Rendered + uploaded ${tileParts.length} tile(s) from ${pages.length} page(s) for transcription.`);
+      // PR87 pipelining: tiles upload per-batch inside the batch loop,
+      // so batch i's upload overlaps earlier batches' transcription
+      // instead of all uploads serialising before the first call.
+      const tileParts: any[] = new Array(tiles.length);
+      tileAcc.uploaded = 0;
+      console.log(`      [extraction.ts] Rendered ${tiles.length} tile(s) from ${pages.length} page(s) for transcription.`);
 
-      const BATCH_TILES = Number(process.env.BATCH_TILES) || 16;
+      const BATCH_TILES = BATCH_TILES_EARLY;
       const BATCH_CONCURRENCY = resolveBatchConcurrency(); // PR84 default 6; env wins
-      const tileBatches: any[][] = [];
-      for (let i = 0; i < tileParts.length; i += BATCH_TILES) tileBatches.push(tileParts.slice(i, i + BATCH_TILES));
+      // PR87: routed jobs batch within page boundaries so each batch
+      // carries one page's model; unrouted jobs keep flat batching.
+      const perPageCounts = tileAcc.perPageRendered.map(n => n ?? 0);
+      const pageBatches = perPageRouting && perPageCounts.reduce((a,b)=>a+b,0) === tiles.length
+        ? planPageBatches(pages, perPageCounts, BATCH_TILES)
+        : null;
+      const batchRanges = pageBatches ?? Array.from(
+        { length: Math.ceil(tiles.length / BATCH_TILES) },
+        (_, i) => ({ start: i * BATCH_TILES, end: Math.min((i + 1) * BATCH_TILES, tiles.length), page: 0 }));
+      const tileBatches = batchRanges;
       if (tileBatches.length === 0) {
         tileAcc.transcribed = 0;
         tileAcc.blocks = 0;
@@ -2106,7 +2169,19 @@ async function extractFromPDFInner(
       // PR84 blank-tile skip: whole all-blank batches never reach the
       // model; their tiles enter the transcript empty and every sent
       // batch keeps its original index/offset/cache key. Loud, counted.
-      const blankPlan = planBlankBatchSkips(inkFractions, BATCH_TILES, isBlankTileSkipDisabled());
+      const flatBlankPlan = planBlankBatchSkips(inkFractions, BATCH_TILES, isBlankTileSkipDisabled());
+      const blankPlan = pageBatches ? (() => {
+        const skipBatches = new Set<number>(); let skippedTiles = 0;
+        if (!isBlankTileSkipDisabled()) batchRanges.forEach((r, bi) => {
+          let allBlank = r.end > r.start;
+          for (let i = r.start; i < r.end && allBlank; i++) {
+            const ink = inkFractions[i];
+            allBlank = ink != null && ink < BLANK_TILE_INK_MAX_FRACTION;
+          }
+          if (allBlank) { skipBatches.add(bi); skippedTiles += r.end - r.start; }
+        });
+        return { skipBatches, skippedTiles, blankTiles: flatBlankPlan.blankTiles };
+      })() : flatBlankPlan;
       tileAcc.blankTiles = blankPlan.blankTiles;
       tileAcc.blankBatchesSkipped = blankPlan.skipBatches.size;
       tileAcc.blankTilesSkipped = blankPlan.skippedTiles;
@@ -2123,10 +2198,10 @@ async function extractFromPDFInner(
       // pass and the single retry round below so the retry cannot drift from the
       // original request.
       const transcribeCall = async (
-        batch: any[], tileOffset: number, cacheKey: string, label: string
+        batch: any[], tileOffset: number, cacheKey: string, label: string,
+        configured: string = jobModels.transcription
       ): Promise<any> => {
         const prompt = getTranscriptionPrompt(batch.length, tileOffset);
-        const configured = jobModels.transcription;
 
         // One transcription call on ONE model. The model, its thinking
         // config and the telemetry bucket all follow the model actually
@@ -2205,14 +2280,21 @@ async function extractFromPDFInner(
       // synchronously, so concurrent batches cannot overshoot the cap).
       const tileRecoveryBudget: TileRecoveryBudget = { maxTotalCalls: TILE_RECOVERY_MAX_CALLS_TOTAL, usedCalls: 0 };
 
-      const batchResults = await mapLimit(tileBatches, BATCH_CONCURRENCY, async (batch, bi) => {
-        const tileOffset = bi * BATCH_TILES;
+      const batchResults = await mapLimit(tileBatches, BATCH_CONCURRENCY, async (range, bi) => {
+        const tileOffset = range.start;
+        const batchLen = range.end - range.start;
         if (blankPlan.skipBatches.has(bi)) {
-          return batch.map((_, i) => ({ tile: tileOffset + i + 1, blocks: [] as string[][] }));
+          return Array.from({ length: batchLen }, (_, i) => ({ tile: tileOffset + i + 1, blocks: [] as string[][] }));
         }
+        const parts = await uploadTiles(tiles.slice(range.start, range.end));
+        parts.forEach((part, i) => { tileParts[range.start + i] = part; });
+        tileAcc.uploaded = (tileAcc.uploaded ?? 0) + parts.length;
+        cost.tiles += parts.length;
+        const batch = parts;
+        const batchModel = range.page ? (modelByPage[range.page] ?? jobModels.transcription) : jobModels.transcription;
         const label = `batch ${bi + 1}/${tileBatches.length}`;
         const parsed = await transcribeCall(
-          batch, tileOffset, `${sourceHash}_transcribe_b${bi}of${tileBatches.length}`, label
+          batch, tileOffset, `${sourceHash}_transcribe_b${bi}of${tileBatches.length}`, label, batchModel
         );
 
         const first = sanitizeTranscriptTiles(parsed?.tiles, tileOffset, batch.length);
@@ -2253,7 +2335,7 @@ async function extractFromPDFInner(
               callLabel = `${label} single-tile degenerate re-issue ${tileNumbers[0]}`;
               cacheKey = `${sourceHash}_transcribe_b${bi}s${tileNumbers[0]}d`;
             }
-            const rp = await transcribeCall(parts, callOffset, cacheKey, callLabel);
+            const rp = await transcribeCall(parts, callOffset, cacheKey, callLabel, batchModel);
             return sanitizeTranscriptTiles(rp?.tiles, callOffset, parts.length);
           },
         });
@@ -2285,6 +2367,15 @@ async function extractFromPDFInner(
       const allTiles = batchResults.flat();
       tileAcc.transcribed = allTiles.length;
       tileAcc.blocks = allTiles.reduce((a, t) => a + t.blocks.length, 0);
+      if (transcriptCacheFile && tileAcc.missingAfterRetry === 0 && tileAcc.degenerateDiscarded === 0 && allTiles.length > 0) {
+        try {
+          await transcriptCacheFile.save(JSON.stringify({ tiles: allTiles, storedAt: new Date().toISOString() }),
+            { contentType: 'application/json' });
+          console.log(`      [extraction.ts] Transcript cache stored (${allTiles.length} tile(s)).`);
+        } catch (e: any) {
+          console.warn(`      [extraction.ts] Transcript cache write failed (${e.message}).`);
+        }
+      }
       return allTiles;
     };
 

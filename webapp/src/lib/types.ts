@@ -719,6 +719,9 @@ export interface WorkbookTotals {
   blankPriceCount: number;
   /** JF/valve/BFP rows priced as regular manholes (confirm supplier price). */
   proxyPricedCount: number;
+  /** PR89: families whose SUMMARY total evaluated to an error/missing —
+   * grandTotal is then the sum of the priced sections only (partial). */
+  incompleteSections?: string[];
 }
 
 export interface ProcessResponse {

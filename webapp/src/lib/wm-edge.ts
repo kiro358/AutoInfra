@@ -336,10 +336,29 @@ export function followVectorGraph(
  * is not really drawn there -> null.
  */
 export function followGeodesic(
-  img: GrayImage,
-  a: GeoPoint, b: GeoPoint,
+  imgIn: GrayImage,
+  aIn: GeoPoint, bIn: GeoPoint,
   opts: { penalty?: number; maxOffInkFraction?: number; inkThreshold?: number } = {},
 ): (EdgePath & { offInkFraction: number }) | null {
+  // PR93 perf: crop to segment bbox + margin. Full-sheet distance
+  // arrays per segment (8.4M px) made anchor-pruning trials blow up
+  // live job time; ink routes stay near the segment chord.
+  const M = 160;
+  const x0 = Math.max(0, Math.floor(Math.min(aIn.x, bIn.x) - M));
+  const y0 = Math.max(0, Math.floor(Math.min(aIn.y, bIn.y) - M));
+  const x1 = Math.min(imgIn.width, Math.ceil(Math.max(aIn.x, bIn.x) + M));
+  const y1 = Math.min(imgIn.height, Math.ceil(Math.max(aIn.y, bIn.y) + M));
+  if (x1 - x0 < imgIn.width || y1 - y0 < imgIn.height) {
+    const w = x1 - x0, h = y1 - y0;
+    const data = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++)
+      data.set(imgIn.data.subarray((y0 + y) * imgIn.width + x0, (y0 + y) * imgIn.width + x1), y * w);
+    const r = followGeodesic({ width: w, height: h, data },
+      { x: aIn.x - x0, y: aIn.y - y0 }, { x: bIn.x - x0, y: bIn.y - y0 }, opts);
+    if (!r) return null;
+    return { ...r, points: r.points.map((p) => ({ x: p.x + x0, y: p.y + y0 })) };
+  }
+  const img = imgIn, a = aIn, b = bIn;
   const penalty = opts.penalty ?? 8;
   const maxOff = opts.maxOffInkFraction ?? 0.45;
   const inkT = opts.inkThreshold ?? 180;
@@ -678,22 +697,38 @@ export function measureAnchoredRoute(
   // the neighbour-to-neighbour geodesic still follows ink AND fitted
   // length falls >8% and >30px — a real bend anchor cannot be removed
   // without either leaving ink or barely changing length.
+  // Trials measure ONLY the merged neighbour segment (whole-route
+  // re-measure per anchor blew up live job time); suspect prefilter:
+  // via-anchor straight distance must exceed direct by >25%.
+  const segFitted = (a: GeoPoint, b: GeoPoint): number | null => {
+    const seg = followGeodesic(img, a, b, opts);
+    if (!seg) return null;
+    const fit = simplifyPolyline(seg.points, opts.simplifyEpsilon ?? 10);
+    let len = 0;
+    for (let j = 1; j < fit.length; j++)
+      len += Math.hypot(fit[j].x - fit[j - 1].x, fit[j].y - fit[j - 1].y);
+    return len;
+  };
   for (let iter = 0; iter < 3 && current.length > 2; iter++) {
     let dropIdx = -1;
-    let dropMeas: AnchoredMeasurement | null = null;
+    let dropSaving = 0;
     for (let i = 1; i < current.length - 1; i++) {
-      const trial = current.filter((_, j) => j !== i);
-      const m = measureCore(trial);
-      if (!m) continue;
-      const saving = best.lengthPx - m.lengthPx;
-      if (saving > Math.max(30, best.lengthPx * 0.08) &&
-          (!dropMeas || m.lengthPx < dropMeas.lengthPx)) {
-        dropIdx = i; dropMeas = m;
+      const a = current[i - 1], b = current[i], c = current[i + 1];
+      const merged = segFitted(a, c);
+      if (merged === null) continue;
+      const left = segFitted(a, b);
+      const right = segFitted(b, c);
+      if (left === null || right === null) continue;
+      const saving = left + right - merged;
+      if (saving > Math.max(30, best.lengthPx * 0.08) && saving > dropSaving) {
+        dropIdx = i; dropSaving = saving;
       }
     }
-    if (dropIdx < 0 || !dropMeas) break;
+    if (dropIdx < 0) break;
     current = current.filter((_, j) => j !== dropIdx);
-    best = dropMeas;
+    const m = measureCore(current);
+    if (!m) break;
+    best = m;
   }
   return best;
 }

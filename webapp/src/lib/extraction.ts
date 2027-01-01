@@ -2637,11 +2637,13 @@ async function extractFromPDFInner(
             const measure = (pts: { x: number; y: number }[]) =>
               measureAnchoredRoute(gray, pts.map((pt) => ({ x: pt.x * sc, y: pt.y * sc })));
             let edgeRefs = 0, edgeRoutes = 0, edgeDropped = 0;
-            references = references.flatMap((r) => {
-              const m = measure(r.points);
-              if (!m) { edgeDropped++; return []; }
+            // Calibration refs keep the model polyline (PR90: spread
+            // 0.3-1.0% solved; edge-measured refs spread 14.3% live
+            // PR91 keele1 — anchor error dominates short refs). Scale
+            // into gray px so units match edge-measured routes.
+            references = references.map((r) => {
               edgeRefs++;
-              return [{ ...r, points: m.points }];
+              return { ...r, points: r.points.map((pt) => ({ x: pt.x * sc, y: pt.y * sc })) };
             });
             routes = routes.flatMap((r) => {
               const anchors = r.nodes && r.nodes.length >= 2 ? r.nodes.map((n) => n.point) : r.points;

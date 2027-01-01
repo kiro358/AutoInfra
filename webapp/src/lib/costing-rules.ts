@@ -638,13 +638,14 @@ export function priceTakeoff(
     laborEach: 0,
   }));
 
-  // PR74 tracer convention: corpus truth sheets carry TRACER at half
-  // the total watermain length (41 sheets, exact half; Keele desired
-  // carries full length — estimator variance, flagged derived).
+  // PR90 tracer convention (audit pr90_work/audit.md): TRACER qty =
+  // total pipe metres in 22/22 priced golden projects (template formula
+  // =C20 on Keele, 79m on 79m of pipe). The PR74 half-length derivation
+  // contradicted the golden set; full length is the estimator basis.
   // Only when lengths are known and no tracer was captured.
   const wmTotalLength = watermain.reduce((a, w) => a + (w.length > 0 ? w.length : 0), 0);
   if (wmTotalLength > 0 && !watermainSpecials.some((sp) => /TRACER/i.test(sp.specialName))) {
-    const qty = Math.ceil(wmTotalLength / 2);
+    const qty = wmTotalLength;
     watermainSpecials.push({
       item: watermainSpecials.length + 1,
       specialName: 'TRACER',
@@ -656,8 +657,8 @@ export function priceTakeoff(
     });
     withheld.push({
       entity: 'TRACER', field: 'quantity', kind: 'derived',
-      question: `Tracer wire quantity derived as half the watermain length (${wmTotalLength}m / 2 = ${qty}m) per corpus convention — confirm (some sheets carry full length).`,
-      defaultApplied: { value: qty, source: 'derived: tracer = WM length/2 (corpus census, 41 sheets)' },
+      question: `Tracer wire quantity derived as the full watermain length (${qty}m) per desired-sheet template convention (22/22 golden projects) — confirm.`,
+      defaultApplied: { value: qty, source: 'derived: tracer = full WM length (PR90 audit, 22/22 golden)' },
     });
   }
 

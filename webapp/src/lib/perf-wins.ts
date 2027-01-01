@@ -11,14 +11,17 @@
  *    (BATCH_TILES code default is NOT changed: deploy pins it to 4, so a
  *    code change would be dead in prod and only drift eval from prod.)
  *
- * 2. S12 Route B shelf gate, RESTORED. PR77 shelf (#105, e573db8d) put the
- *    raster grounding pass behind ENABLE_WM_GEOMETRY_ROUTE_B=true
- *    (default off) after it failed its +-10% WM-length bar; a later rebase
- *    clobbered the gate (same incident class PR79 fixed for the
- *    city-duplicate kill), so prod has been paying ~19% of job $ for a
- *    shelved pass (Keele $0.058, Uxbridge $0.0083 withheld-unused).
- *    Restoring the exact shelf condition is the score-neutral-vs-intended
- *    behaviour; DISABLE_WM_GEOMETRY still kills all of S12.
+ * 2. S12 Route B gate. PR77 shelf (#105) put the v1 raster grounding
+ *    pass behind ENABLE_WM_GEOMETRY_ROUTE_B=true (default off) after it
+ *    failed its +-10% WM-length bar; PR84 restored that gate after a
+ *    rebase clobbered it. PR90 v2 (endpoint-anchored shared-trench
+ *    model, fact-verified >=3 calibration refs at spread <=7%,
+ *    tee-aware duplicate guard) re-enables Route B by default so its
+ *    verdict bar (>=3 Keele live runs per-diameter +-10%) can be proven
+ *    live; kill = DISABLE_WM_GEOMETRY_ROUTE_B or
+ *    ENABLE_WM_GEOMETRY_ROUTE_B=false. If the bar fails, the shelf
+ *    condition (exact 'true' only) is restored in a follow-up, as #105.
+ *    DISABLE_WM_GEOMETRY still kills all of S12.
  *
  * 3. Blank-tile batch skip. Census (2026-12-31, Keele 60 + Uxbridge 48
  *    tiles vs pr80 transcripts): zero-block tiles are NOT blank — ink
@@ -50,13 +53,16 @@ export function resolveBatchConcurrency(
 }
 
 /**
- * S12 Route B (raster grounding pass) enable gate — the PR77 shelf
- * condition verbatim: only the exact string 'true' enables it.
+ * S12 Route B (raster grounding pass) enable gate — PR90 v2: on by
+ * default, kill switch DISABLE_WM_GEOMETRY_ROUTE_B (any truthy value)
+ * or ENABLE_WM_GEOMETRY_ROUTE_B=false. See header note 2.
  */
 export function isWmGeometryRouteBEnabled(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
-  return env.ENABLE_WM_GEOMETRY_ROUTE_B === 'true';
+  if ((env.ENABLE_WM_GEOMETRY_ROUTE_B ?? '').trim().toLowerCase() === 'false') return false;
+  const kill = (env.DISABLE_WM_GEOMETRY_ROUTE_B ?? '').trim().toLowerCase();
+  return kill === '' || kill === 'false' || kill === '0' || kill === 'no';
 }
 
 /** Ink fraction (dark pixels / sampled pixels) under which a tile is
@@ -146,39 +152,4 @@ export function summarizeCallTimings(
     bucket.maxDurationMs = Math.max(bucket.maxDurationMs, t.durationMs);
   }
   return summary;
-}
-
-/** PR87 experiment wins. Pure helpers; extraction.ts owns call sites. */
-export function isTranscriptCacheDisabled(env: Record<string,string|undefined>=process.env): boolean {
-  const v=env.DISABLE_TRANSCRIPT_CACHE; if(v===undefined) return false;
-  const t=v.trim().toLowerCase(); return t!==''&&t!=='false'&&t!=='0'&&t!=='no';
-}
-export function isPerPageRoutingDisabled(env: Record<string,string|undefined>=process.env): boolean {
-  const v=env.DISABLE_PER_PAGE_ROUTING; if(v===undefined) return false;
-  const t=v.trim().toLowerCase(); return t!==''&&t!=='false'&&t!=='0'&&t!=='no';
-}
-/** Cache identity: every input that can change a transcript. Hash computed by caller. */
-export function transcriptCacheKeyMaterial(parts: {
-  sourceHash: string; pages: number[]; dpiByPage: Record<number,number>;
-  modelByPage: Record<number,string>; batchTiles: number; promptHash: string; version: number;
-}): string {
-  const dpi = parts.pages.map(p=>`${p}:${parts.dpiByPage[p]??''}`).join(',');
-  const models = parts.pages.map(p=>`${p}:${parts.modelByPage[p]??''}`).join(',');
-  return ['v'+parts.version, parts.sourceHash, parts.pages.join(','), dpi, models, 'b'+parts.batchTiles, parts.promptHash].join('|');
-}
-export interface PageBatch { start: number; end: number; page: number; }
-/** Batches that never cross a page boundary (per-page model routing).
- *  perPageCounts parallel to pages. Order/numbering preserved. */
-export function planPageBatches(pages: number[], perPageCounts: number[], batchTiles: number): PageBatch[] {
-  const out: PageBatch[] = []; let offset = 0;
-  pages.forEach((page,i)=>{ const n = perPageCounts[i] ?? 0;
-    for(let s=0;s<n;s+=batchTiles) out.push({start:offset+s,end:offset+Math.min(s+batchTiles,n),page});
-    offset += n; });
-  return out;
-}
-/** Validate a cached transcript payload before replaying it. */
-export function isValidCachedTranscript(v: unknown): v is {tile:number;blocks:string[][]}[] {
-  return Array.isArray(v) && v.length>0 && v.every(t=>t&&typeof t==='object'
-    && Number.isFinite((t as any).tile) && Array.isArray((t as any).blocks)
-    && (t as any).blocks.every((b:any)=>Array.isArray(b)&&b.every((x:any)=>typeof x==='string')));
 }

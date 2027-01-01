@@ -1,14 +1,41 @@
 /**
- * S12 — watermain geometry specialist (PR77, design pr76_evidence.md).
+ * S12 — watermain geometry specialist (PR77 design pr76; PR90 v2 audit
+ * pr90_work/audit.md).
  *
  * WM diameters/specials are labelled on drawings; lengths usually are not
  * printed. This module derives a length from drawn geometry ONLY when the
- * sheet calibrates against >=2 length-labelled reference runs on the same
- * sheet (the SME scale-off method): spread <=7% prices, 7-15% prices with a
- * loud uncertainty flag, anything else withholds + flags (today's behaviour).
+ * sheet calibrates against >=3 FACT-VERIFIED length-labelled reference
+ * runs on the same sheet (the SME scale-off method, Q18): references are
+ * selected from extracted sewer facts, the model only grounds their drawn
+ * polyline and reads the exact stated length, and code rejects any read
+ * that does not match the fact (diameter + length window). Calibration
+ * spread <=7% prices; >7% withholds + flags. The v1 priced-uncertain
+ * tier (7-15%) is dropped: it was the de-facto operating tier on Keele
+ * (10.4-13.7% every Hydrogen run) and priced a wrong diameter split.
  * Stated length always beats derived. Every derived length carries its
- * calibration provenance into the AUDIT sheet via a 'derived' withheld item.
- * Kill switch: DISABLE_WM_GEOMETRY (registry S12-wm-geometry).
+ * calibration provenance into the AUDIT sheet via a 'derived' withheld
+ * item. Kill switch: DISABLE_WM_GEOMETRY (registry S12-wm-geometry);
+ * Route B additionally behind the perf-wins gate.
+ *
+ * v2 route model (S14 endpoint-capture mould, fail-closed):
+ *  - Routes are endpoint-anchored node sequences (connection / tapping
+ *    sleeve -> valve chamber -> BFP -> tee -> bends -> building entry /
+ *    riser). A route prices only if its first/last nodes resolve to a
+ *    known terminus kind or a captured special/structure, and the
+ *    diameter is unique among returned routes.
+ *  - Shared trench is explicit: fire/domestic commonly share one trench
+ *    (12/20 corpus multi-pipe projects have exact equal-length pairs),
+ *    so equality is NOT rejected blanket. The duplicate guard fires only
+ *    when two diameter polylines overlap >80% AND no tee/branch node
+ *    explains it (tee at/near the shared end, or a branch segment after
+ *    a tee node): then the smaller-diameter length is withheld + flagged
+ *    rather than pricing a copy-paste trace twice. Keele's 43/36 split
+ *    (50mm branches at the 150x50 tee, hence shorter) falls out of the
+ *    shared+branch decomposition recorded in provenance.
+ *  - Stitch hygiene: consecutive/backtracking points are dropped before
+ *    measuring (tile-crossing repeats double-counted overlap segments),
+ *    duplicate node sightings must agree (agreeSightings, wired in v2;
+ *    dead code in v1).
  *
  * Two measurement routes feed this core:
  *  - Route A (text/vector sheets): positioned-text anchors (text-takeoff).
@@ -20,8 +47,11 @@ import type { TakeoffFacts, WatermainFact, WithheldItem } from './types';
 import { isSpecialistDisabled } from './specialists';
 
 export const WM_GEOMETRY_ID = 'S12-wm-geometry' as const;
+/** v2: spread <=7% prices, anything wider withholds (no uncertain tier). */
 export const WM_CALIB_PRICE_SPREAD = 0.07;
-export const WM_CALIB_FLAG_SPREAD = 0.15;
+/** Minimum fact-verified references and minimum stated length per ref. */
+export const WM_MIN_REFERENCES = 3;
+export const WM_MIN_REFERENCE_LENGTH_M = 10;
 /** Firing budget: at most this many crop/grounding tiles per job beyond the
  *  single geometry pass page (specials verification). */
 export const WM_GEOMETRY_MAX_CROP_TILES = 6;
@@ -33,12 +63,28 @@ export interface ReferenceRun {
   label: string;
   statedLengthM: number;
   points: GeoPoint[];
+  diameterMm?: number | null;
+  system?: 'STM' | 'SAN' | null;
+  /** True when label/length/diameter were verified against sewer facts. */
+  verified?: boolean;
+}
+
+export type WmNodeKind =
+  | 'connection' | 'tapping-sleeve' | 'valve-chamber' | 'bfp' | 'tee'
+  | 'bend' | 'valve' | 'hydrant' | 'riser' | 'building-entry' | 'point';
+
+export interface WmNode {
+  kind: WmNodeKind;
+  label?: string;
+  point: GeoPoint;
 }
 
 /** A watermain route traced as an ordered polyline in page coordinates. */
 export interface WmRoute {
   diameterMm: number;
   points: GeoPoint[];
+  /** Endpoint-anchored nodes (Route B v2); absent on Route A anchors. */
+  nodes?: WmNode[];
   /** Fitting counts read on the same pass (specials verification). */
   specials?: { name: string; quantity: number }[];
   bends?: number | null;
@@ -49,12 +95,17 @@ export interface WmMeasurement {
   /** Derived length, rounded UP to nearest metre (SME convention). */
   lengthM: number;
   rawLengthM: number;
-  tier: 'priced' | 'priced-uncertain';
   calibrationSpread: number;
   references: string[];
   routeVertices: number;
   specials?: { name: string; quantity: number }[];
   bends?: number | null;
+  /** Shared-trench decomposition vs the other diameter route, when any. */
+  sharedLengthM?: number;
+  branchLengthM?: number;
+  teeExplained?: boolean;
+  startKind?: string;
+  endKind?: string;
 }
 
 export interface Calibration {
@@ -72,74 +123,316 @@ export function polylineLength(points: GeoPoint[]): number {
 }
 
 /**
- * Per-sheet scale calibration from length-labelled reference runs.
- * Returns null (withhold) with <2 usable references or spread >15%.
+ * Stitch hygiene: drop consecutive points closer than minSep (tile-overlap
+ * repeats) and backtracking points (a segment that reverses back toward
+ * the previous point — the model re-tracing an overlap strip). Without
+ * this, polylineLength double-counts the repeated segment.
  */
-export function calibrationReport(references: ReferenceRun[]): { usable: number; spread: number | null } {
-  const usable = references.filter(
-    (r) => r.statedLengthM > 0 && r.points.length >= 2 && polylineLength(r.points) > 0,
+export function cleanPolyline(points: GeoPoint[], minSep: number): GeoPoint[] {
+  const out: GeoPoint[] = [];
+  for (const p of points) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    const last = out[out.length - 1];
+    if (last && Math.hypot(p.x - last.x, p.y - last.y) < minSep) continue;
+    out.push(p);
+  }
+  // Backtrack pass: A->B->C where C returns near A (within minSep*2 or
+  // 25% of AB) means B was an out-and-back spur; drop B (and C if it
+  // duplicates A). Repeat until stable, bounded.
+  let changed = true;
+  let guard = 0;
+  while (changed && guard++ < 50 && out.length >= 3) {
+    changed = false;
+    for (let i = 1; i < out.length - 1; i++) {
+      const a = out[i - 1], b = out[i], c = out[i + 1];
+      const ab = Math.hypot(b.x - a.x, b.y - a.y);
+      const ac = Math.hypot(c.x - a.x, c.y - a.y);
+      const dot = (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y);
+      if (dot < 0 && ac < Math.max(minSep * 2, ab * 0.25)) {
+        out.splice(i, 1);
+        changed = true;
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function usableReferences(references: ReferenceRun[]): ReferenceRun[] {
+  return references.filter(
+    (r) => r.statedLengthM >= WM_MIN_REFERENCE_LENGTH_M
+      && r.points.length >= 2
+      && polylineLength(cleanPolyline(r.points, 0)) > 0,
   );
-  if (usable.length < 2) return { usable: usable.length, spread: null };
-  const scales = usable.map((r) => polylineLength(r.points) / r.statedLengthM).sort((a, b) => a - b);
+}
+
+function scaleStats(set: { r: ReferenceRun; scale: number }[]): { median: number; spread: number } {
+  const scales = set.map((x) => x.scale).sort((a, b) => a - b);
   const mid = Math.floor(scales.length / 2);
   const median = scales.length % 2 ? scales[mid] : (scales[mid - 1] + scales[mid]) / 2;
-  return { usable: usable.length, spread: median > 0 ? (scales[scales.length - 1] - scales[0]) / median : null };
+  const spread = median > 0 ? (scales[scales.length - 1] - scales[0]) / median : Infinity;
+  return { median, spread };
+}
+
+/**
+ * Per-sheet scale calibration from fact-verified reference runs.
+ * v2 gates: >=3 usable refs (each >=10m), spread <=7% or withhold.
+ * One outlier drop is kept, but only when >=3 refs remain after it.
+ */
+export function calibrationReport(references: ReferenceRun[]): { usable: number; spread: number | null } {
+  const usable = usableReferences(references);
+  if (usable.length < WM_MIN_REFERENCES) return { usable: usable.length, spread: null };
+  const set = usable.map((r) => ({ r, scale: polylineLength(cleanPolyline(r.points, 0)) / r.statedLengthM }));
+  return { usable: usable.length, spread: scaleStats(set).spread };
 }
 
 export function calibrate(references: ReferenceRun[]): Calibration | null {
-  const usable = references.filter(
-    (r) => r.statedLengthM > 0 && r.points.length >= 2 && polylineLength(r.points) > 0,
-  );
-  if (usable.length < 2) return null;
-  const withScale = usable.map((r) => ({ r, scale: polylineLength(r.points) / r.statedLengthM }));
-  const evaluate = (set: typeof withScale) => {
-    const scales = set.map((x) => x.scale).sort((a, b) => a - b);
-    const mid = Math.floor(scales.length / 2);
-    const median = scales.length % 2 ? scales[mid] : (scales[mid - 1] + scales[mid]) / 2;
-    const spread = median > 0 ? (scales[scales.length - 1] - scales[0]) / median : Infinity;
-    return { median, spread };
-  };
-  let set = withScale;
-  let { median, spread } = evaluate(set);
-  // One outlier reference (mis-grounded endpoint) must not veto the sheet:
-  // with >=3 references, drop the scale farthest from the median once and
-  // re-gate. Provenance lists only the references actually used.
-  if (spread > WM_CALIB_FLAG_SPREAD && set.length >= 3) {
+  const usable = usableReferences(references);
+  if (usable.length < WM_MIN_REFERENCES) return null;
+  let set = usable.map((r) => ({ r, scale: polylineLength(cleanPolyline(r.points, 0)) / r.statedLengthM }));
+  let { median, spread } = scaleStats(set);
+  if (spread > WM_CALIB_PRICE_SPREAD && set.length - 1 >= WM_MIN_REFERENCES) {
     const worst = [...set].sort((a, b) => Math.abs(b.scale - median) - Math.abs(a.scale - median))[0];
     const reduced = set.filter((x) => x !== worst);
-    const retry = evaluate(reduced);
-    if (retry.spread <= WM_CALIB_FLAG_SPREAD) { set = reduced; median = retry.median; spread = retry.spread; }
+    const retry = scaleStats(reduced);
+    if (retry.spread <= WM_CALIB_PRICE_SPREAD) { set = reduced; median = retry.median; spread = retry.spread; }
   }
-  if (!(median > 0) || spread > WM_CALIB_FLAG_SPREAD) return null;
+  if (!(median > 0) || spread > WM_CALIB_PRICE_SPREAD) return null;
   return { unitsPerMetre: median, spread, references: set.map((x) => x.r.label) };
 }
 
-/** Derive WM lengths from traced routes under a sheet calibration. */
-export function deriveWmLengths(routes: WmRoute[], references: ReferenceRun[]): WmMeasurement[] {
-  const calib = calibrate(references);
-  if (!calib) return [];
-  const out: WmMeasurement[] = [];
-  for (const route of routes) {
-    if (route.points.length < 2 || !(route.diameterMm > 0)) continue;
-    const drawn = polylineLength(route.points);
-    if (!(drawn > 0)) continue;
-    const raw = drawn / calib.unitsPerMetre;
-    // Sanity bounds: a derived WM under 2m or over 2000m is a tracing error,
-    // not a watermain — withhold rather than price nonsense.
-    if (raw < 2 || raw > 2000) continue;
+// --- Fact-verified reference selection (v2) ----------------------------------
+
+export interface ReferenceCandidate {
+  index: number;
+  label: string;
+  /** Extracted length, rounded UP to nearest metre (SME). */
+  factLengthM: number;
+  diameterMm: number;
+  system: 'STM' | 'SAN' | null;
+}
+
+/**
+ * Reference candidates come from extracted sewer facts, never from the
+ * model's imagination: longest runs first, >=10m, deduped on
+ * length+diameter+system (identical candidates are ambiguous to ground).
+ */
+export function selectReferenceCandidates(facts: TakeoffFacts, max = 8): ReferenceCandidate[] {
+  const seen = new Set<string>();
+  const out: ReferenceCandidate[] = [];
+  const runs = facts.sewers
+    .filter((s) => !s.isLineItem && s.length !== null && s.length >= WM_MIN_REFERENCE_LENGTH_M
+      && s.pipeDiameter !== null && s.pipeDiameter > 0)
+    .sort((a, b) => (b.length ?? 0) - (a.length ?? 0));
+  for (const s of runs) {
+    const system = /\bSAN\b/i.test(s.runLabel) ? 'SAN' : /\bSTM\b/i.test(s.runLabel) ? 'STM' : null;
+    const key = `${s.length}|${s.pipeDiameter}|${system ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     out.push({
-      diameterMm: route.diameterMm,
-      lengthM: Math.ceil(raw),
-      rawLengthM: raw,
-      tier: calib.spread <= WM_CALIB_PRICE_SPREAD ? 'priced' : 'priced-uncertain',
-      calibrationSpread: calib.spread,
-      references: calib.references,
-      routeVertices: route.points.length,
-      specials: route.specials,
-      bends: route.bends ?? null,
+      index: out.length,
+      label: s.runLabel,
+      factLengthM: s.length as number,
+      diameterMm: s.pipeDiameter as number,
+      system,
     });
+    if (out.length >= max) break;
   }
   return out;
+}
+
+/**
+ * Verify a model-read exact stated length against its fact candidate.
+ * Fact length is the stated length rounded UP, so the exact read must sit
+ * in (fact-1, fact] (small slack for read rounding, S14 window). Returns
+ * the length to calibrate with: the verified exact read, or fact-0.5
+ * (midpoint of the rounding interval) when no exact read was returned.
+ * Null = unverified read, reject the reference.
+ */
+export function verifiedReferenceLength(candidate: ReferenceCandidate, exactReadM: unknown): number | null {
+  const exact = Number(exactReadM);
+  if (!Number.isFinite(exact) || exact <= 0) return candidate.factLengthM - 0.5;
+  if (exact > candidate.factLengthM - 1.15 && exact <= candidate.factLengthM + 0.15) return exact;
+  return null;
+}
+
+// --- Shared-trench / duplicate guard (v2) ------------------------------------
+
+/** Fraction of route A's sampled points within tol of route B's polyline. */
+export function routeOverlapFraction(a: GeoPoint[], b: GeoPoint[], tol: number): number {
+  if (a.length === 0 || b.length < 2) return 0;
+  const distToSeg = (p: GeoPoint, s: GeoPoint, e: GeoPoint): number => {
+    const dx = e.x - s.x, dy = e.y - s.y;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((p.x - s.x) * dx + (p.y - s.y) * dy) / len2));
+    return Math.hypot(p.x - (s.x + t * dx), p.y - (s.y + t * dy));
+  };
+  // Sample A densely so a long shared segment counts by length, not vertices.
+  const samples: GeoPoint[] = [];
+  for (let i = 1; i < a.length; i++) {
+    const seg = Math.hypot(a[i].x - a[i - 1].x, a[i].y - a[i - 1].y);
+    const steps = Math.max(1, Math.min(50, Math.ceil(seg / Math.max(tol, 1))));
+    for (let k = 0; k < steps; k++) {
+      samples.push({
+        x: a[i - 1].x + ((a[i].x - a[i - 1].x) * k) / steps,
+        y: a[i - 1].y + ((a[i].y - a[i - 1].y) * k) / steps,
+      });
+    }
+  }
+  samples.push(a[a.length - 1]);
+  if (samples.length === 0) return 0;
+  let near = 0;
+  for (const p of samples) {
+    let best = Infinity;
+    for (let i = 1; i < b.length; i++) best = Math.min(best, distToSeg(p, b[i - 1], b[i]));
+    if (best <= tol) near++;
+  }
+  return near / samples.length;
+}
+
+/** Length along route up to its tee node, or null when no tee node. */
+function teePosition(route: WmRoute): { atM: number; totalM: number } | null {
+  if (!route.nodes || route.nodes.length === 0) return null;
+  const teeIdx = route.nodes.findIndex((n) => n.kind === 'tee');
+  if (teeIdx < 0) return null;
+  const pts = route.nodes.map((n) => n.point);
+  return {
+    atM: polylineLength(pts.slice(0, teeIdx + 1)),
+    totalM: polylineLength(pts),
+  };
+}
+
+export interface DeriveResult {
+  measurements: WmMeasurement[];
+  /** Diameters withheld by guards, with reason (loud, never silent). */
+  withheldRoutes: { diameterMm: number; reason: string }[];
+}
+
+/**
+ * Derive WM lengths from traced routes under a sheet calibration.
+ * Guards (all fail-closed, reasons returned for warnings/diagnostics):
+ * duplicate diameter routes, unresolved endpoints (Route B nodes),
+ * copy-paste overlap without tee/branch explanation.
+ */
+export function deriveWmLengthsDetailed(routes: WmRoute[], references: ReferenceRun[]): DeriveResult {
+  const withheldRoutes: DeriveResult['withheldRoutes'] = [];
+  const calib = calibrate(references);
+  if (!calib) return { measurements: [], withheldRoutes };
+  const minSep = calib.unitsPerMetre * 0.5; // <0.5m-equivalent repeats
+  const tol = calib.unitsPerMetre * 2; // 2m-equivalent overlap tolerance
+
+  // Unique diameter only: two routes for one diameter is ambiguous.
+  const byDiameter = new Map<number, WmRoute[]>();
+  for (const r of routes) {
+    if (!(r.diameterMm > 0)) continue;
+    const arr = byDiameter.get(r.diameterMm) ?? [];
+    arr.push(r);
+    byDiameter.set(r.diameterMm, arr);
+  }
+  const unique: { route: WmRoute; points: GeoPoint[]; rawM: number }[] = [];
+  for (const [diameterMm, arr] of byDiameter) {
+    if (arr.length > 1) {
+      withheldRoutes.push({ diameterMm, reason: `${arr.length} routes returned for one diameter (ambiguous)` });
+      continue;
+    }
+    const route = arr[0];
+    const points = cleanPolyline(route.points, minSep);
+    if (points.length < 2) {
+      withheldRoutes.push({ diameterMm, reason: 'route collapsed after stitch hygiene' });
+      continue;
+    }
+    // Endpoint anchoring (S14 mould): when nodes are present, both ends
+    // must resolve to a known terminus kind. 'point'/'bend' ends mean the
+    // trace stopped mid-route — withhold rather than price a partial.
+    if (route.nodes && route.nodes.length >= 2) {
+      const startKinds = new Set(['connection', 'tapping-sleeve', 'valve-chamber', 'tee', 'bfp']);
+      const endKinds = new Set(['building-entry', 'riser', 'tee', 'hydrant', 'valve-chamber', 'bfp', 'connection']);
+      const first = route.nodes[0].kind;
+      const last = route.nodes[route.nodes.length - 1].kind;
+      if (!startKinds.has(first) || !endKinds.has(last)) {
+        withheldRoutes.push({
+          diameterMm,
+          reason: `unresolved route endpoints (${first} -> ${last}); trace must run connection/tee to building entry/riser`,
+        });
+        continue;
+      }
+    }
+    const rawM = polylineLength(points) / calib.unitsPerMetre;
+    if (rawM < 2 || rawM > 2000) {
+      withheldRoutes.push({ diameterMm, reason: `derived length ${rawM.toFixed(1)}m outside sanity bounds` });
+      continue;
+    }
+    unique.push({ route, points, rawM });
+  }
+
+  // tee-aware duplicate guard: overlap >80% of the smaller route with no
+  // tee/branch explanation = copy-paste trace; withhold the smaller
+  // diameter. Equal lengths WITH tee geometry are the corpus norm
+  // (shared trench) and price.
+  const dropped = new Set<number>();
+  const shared = new Map<number, { sharedM: number; branchM: number; tee: boolean }>();
+  for (let i = 0; i < unique.length; i++) {
+    for (let j = i + 1; j < unique.length; j++) {
+      const a = unique[i], b = unique[j];
+      // Withhold the smaller-DIAMETER route (audit); on equal lengths
+      // that is the tie-break, else the shorter route.
+      const smaller = Math.abs(a.rawM - b.rawM) < 0.01
+        ? (a.route.diameterMm <= b.route.diameterMm ? a : b)
+        : (a.rawM < b.rawM ? a : b);
+      const larger = smaller === a ? b : a;
+      const overlap = routeOverlapFraction(smaller.points, larger.points, tol);
+      if (overlap <= 0.8) continue;
+      const teeA = teePosition(a.route);
+      const teeB = teePosition(b.route);
+      // Tee explains shared trench when a tee node sits on either route
+      // (branch point) — the shared segment is connection->tee, branches
+      // after it may still coincide on a parallel-trench drawing.
+      const teeExplained = teeA !== null || teeB !== null;
+      const sharedM = overlap * smaller.rawM;
+      shared.set(smaller.route.diameterMm, {
+        sharedM, branchM: Math.max(0, smaller.rawM - sharedM), tee: teeExplained,
+      });
+      shared.set(larger.route.diameterMm, {
+        sharedM, branchM: Math.max(0, larger.rawM - sharedM), tee: teeExplained,
+      });
+      if (!teeExplained) {
+        dropped.add(smaller.route.diameterMm);
+        withheldRoutes.push({
+          diameterMm: smaller.route.diameterMm,
+          reason:
+            `route overlaps the ${larger.route.diameterMm}mm route ${(overlap * 100).toFixed(0)}% ` +
+            'with no tee/branch node explaining a shared trench (copy-paste trace suspected)',
+        });
+      }
+    }
+  }
+
+  const measurements: WmMeasurement[] = [];
+  for (const u of unique) {
+    if (dropped.has(u.route.diameterMm)) continue;
+    const sh = shared.get(u.route.diameterMm);
+    measurements.push({
+      diameterMm: u.route.diameterMm,
+      lengthM: Math.ceil(u.rawM),
+      rawLengthM: u.rawM,
+      calibrationSpread: calib.spread,
+      references: calib.references,
+      routeVertices: u.points.length,
+      specials: u.route.specials,
+      bends: u.route.bends ?? null,
+      sharedLengthM: sh ? Math.round(sh.sharedM * 10) / 10 : undefined,
+      branchLengthM: sh ? Math.round(sh.branchM * 10) / 10 : undefined,
+      teeExplained: sh?.tee,
+      startKind: u.route.nodes?.[0]?.kind,
+      endKind: u.route.nodes?.[u.route.nodes.length - 1]?.kind,
+    });
+  }
+  return { measurements, withheldRoutes };
+}
+
+/** Back-compat wrapper (Route A / existing callers). */
+export function deriveWmLengths(routes: WmRoute[], references: ReferenceRun[]): WmMeasurement[] {
+  return deriveWmLengthsDetailed(routes, references).measurements;
 }
 
 // --- Tile -> page stitch (Route B) -------------------------------------------
@@ -203,6 +496,15 @@ export function agreeSightings(points: GeoPoint[], tolerancePx: number): GeoPoin
   return { x: cx, y: cy };
 }
 
+/** Stable short hash for cache keys (prompt/plan changes must not serve
+ *  stale geometry — v1 cache key was sourceHash+page+model only). */
+export function wmPromptHash(prompt: string, plan: TilePlan): string {
+  let h = 5381;
+  const s = `${prompt}|${plan.cols}x${plan.rows}|${plan.pageWidthPx}x${plan.pageHeightPx}|${plan.tilePx}|${plan.overlapPx}`;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
 // --- Applying measurements to facts ------------------------------------------
 
 export interface WmGeometryOutcome {
@@ -211,19 +513,29 @@ export interface WmGeometryOutcome {
   detail: Record<string, number>;
 }
 
-/** WM incomplete = a diameter fact with no stated length, or no WM at all
- *  while specials/valves exist. Stated lengths are never touched. */
+/** WM incomplete = a diameter fact with no stated length. Stated lengths
+ *  are never touched. */
 export function wmGeometryNeeded(facts: TakeoffFacts): boolean {
   if (isSpecialistDisabled(WM_GEOMETRY_ID)) return false;
   return facts.watermain.some((w) => !(w.length > 0));
+}
+
+/** Diameter-aware specials family key: "150mm bend" and "50mm bend" are
+ *  distinct; "valve" does not suppress "50mm valve" (v1 exact-name dedupe
+ *  let the first route's generic name suppress the second diameter's). */
+export function specialFamilyKey(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
 /**
  * Fill blank WM lengths from measurements (unique diameter match only —
  * two blank facts of one diameter is ambiguous and stays withheld), add
  * missing specials from the same pass, cross-check bend counts against
- * route vertices (disagreement flags, never invents), and record AUDIT
- * provenance for every derived value. Pure: returns new facts.
+ * route vertices with corpus-calibrated tolerance (desired bends run
+ * 1-2x direction changes: 45/22.5 pairs; flag only outside
+ * [vertices-2, 2*(vertices-1)]), One Locks density sanity (~0.13/m
+ * corpus), and record AUDIT provenance for every derived value.
+ * Pure: returns new facts.
  */
 export function applyWmGeometry(
   facts: TakeoffFacts,
@@ -253,9 +565,13 @@ export function applyWmGeometry(
     };
     if (blanks.length === 0) watermain.push(target);
     target.length = m.lengthM;
+    const sharedNote = m.sharedLengthM !== undefined
+      ? ` Shared trench ${m.sharedLengthM}m + branch ${m.branchLengthM}m${m.teeExplained ? ' (tee node on route)' : ''}.`
+      : '';
+    const anchorNote = m.startKind ? ` Anchors ${m.startKind} -> ${m.endKind}.` : '';
     target.source = {
       method: 'derived',
-      evidence: `S12 ${route}: route ${m.routeVertices} vertices, calibration spread ${(m.calibrationSpread * 100).toFixed(1)}% from ${m.references.join(', ')}`,
+      evidence: `S12 ${route}: route ${m.routeVertices} vertices, calibration spread ${(m.calibrationSpread * 100).toFixed(1)}% from ${m.references.join(', ')}.${sharedNote}${anchorNote}`,
       producer: WM_GEOMETRY_ID,
     };
     fired++;
@@ -271,29 +587,32 @@ export function applyWmGeometry(
       kind: 'derived',
       question:
         `Length of the ${target.sizeAndType} watermain derived by scaling the drawn route ` +
-        `(${route === 'A-text-anchors' ? 'text-layer anchors' : 'per-tile coordinate grounding'}), ` +
-        `calibrated against ${m.references.join(', ')} (spread ${(m.calibrationSpread * 100).toFixed(1)}%). ` +
-        `Raw ${m.rawLengthM.toFixed(1)}m, rounded up to ${m.lengthM}m.` +
-        (m.tier === 'priced-uncertain'
-          ? ' UNCERTAIN: calibration spread exceeds 7% — verify this length against the plan before relying on it.'
-          : ''),
-      defaultApplied: { value: m.lengthM, source: `derived: S12 WM geometry (${route})` },
+        `(${route === 'A-text-anchors' ? 'text-layer anchors' : 'per-tile coordinate grounding, endpoint-anchored'}), ` +
+        `calibrated against fact-verified references ${m.references.join(', ')} (spread ${(m.calibrationSpread * 100).toFixed(1)}%). ` +
+        `Raw ${m.rawLengthM.toFixed(1)}m, rounded up to ${m.lengthM}m.${sharedNote}${anchorNote}`,
+      defaultApplied: { value: m.lengthM, source: `derived: S12 WM geometry v2 (${route})` },
     });
-    if (m.tier === 'priced-uncertain') {
-      warnings.push(
-        `S12 WM geometry: ${target.sizeAndType} length ${m.lengthM}m derived with ${(m.calibrationSpread * 100).toFixed(1)}% calibration spread — verify against the plan.`,
-      );
-    }
     // Specials from the same pass: add only families not already captured.
     for (const sp of m.specials ?? []) {
       if (!(sp.quantity > 0) || !sp.name.trim()) continue;
-      const exists = specials.some((s) => s.specialName.toLowerCase() === sp.name.trim().toLowerCase());
+      const exists = specials.some((s) => specialFamilyKey(s.specialName) === specialFamilyKey(sp.name));
       if (!exists) specials.push({ specialName: sp.name.trim(), quantity: sp.quantity });
     }
-    // Bend cross-check: route vertices-2 interior bends vs counted bends.
-    if (m.bends != null && Math.abs(m.bends - Math.max(0, m.routeVertices - 2)) > 1) {
+    // Bend cross-check, corpus-calibrated (audit: v1 +-1 flagged almost
+    // every correct trace; desired bends include 45/22.5 pairs).
+    if (m.bends != null) {
+      const dirChanges = Math.max(0, m.routeVertices - 2);
+      if (m.bends < dirChanges || m.bends > 2 * Math.max(1, m.routeVertices - 1)) {
+        warnings.push(
+          `S12 WM geometry: ${target.sizeAndType} bend count (${m.bends}) disagrees with traced route direction changes (${dirChanges}) — verify specials against the plan.`,
+        );
+      }
+    }
+    // One Locks density sanity: corpus ~0.13/m; >0.35/m is a miscount.
+    const locks = (m.specials ?? []).find((sp) => /one\s*lock/i.test(sp.name));
+    if (locks && m.lengthM > 0 && locks.quantity / m.lengthM > 0.35) {
       warnings.push(
-        `S12 WM geometry: ${target.sizeAndType} bend count (${m.bends}) disagrees with traced route bends (${Math.max(0, m.routeVertices - 2)}) — verify specials against the plan.`,
+        `S12 WM geometry: ${target.sizeAndType} One Locks count (${locks.quantity} on ${m.lengthM}m) is far above corpus density (~0.13/m) — verify against the plan.`,
       );
     }
   }
@@ -308,20 +627,40 @@ export function applyWmGeometry(
   };
 }
 
-// --- Route B geometry-pass prompt + parser -----------------------------------
+// --- Route B geometry-pass prompt + parser (v2 endpoint-anchored) ------------
 
-export function buildWmGeometryPrompt(projectName: string, page: number, tileCount: number, cols: number, rows: number): string {
+export function buildWmGeometryPrompt(
+  projectName: string,
+  page: number,
+  tileCount: number,
+  cols: number,
+  rows: number,
+  candidates: ReferenceCandidate[] = [],
+  blankDiameters: number[] = [],
+): string {
+  const candidateLines = candidates.map(
+    (c) => `  ref ${c.index}: ${c.diameterMm}mm ${c.system ?? 'sewer'} run "${c.label}", stated length about ${c.factLengthM}m (read the exact stated length off its callout)`,
+  );
+  const diameterLine = blankDiameters.length > 0
+    ? `The watermain diameters needing a traced route are: ${blankDiameters.map((d) => `${d}mm`).join(', ')}. Trace exactly those diameters, one route each.`
+    : 'Trace each PROPOSED watermain diameter you can see, one route per diameter.';
   return [
     `You are measuring watermain geometry on sheet page ${page} of the civil servicing drawing for "${projectName}".`,
     `The ${tileCount} images are overlapping high-resolution TILES of ONE sheet in row-major order (${cols} columns x ${rows} rows), numbered 1 to ${tileCount}.`,
     '',
-    'TASK 1 — REFERENCE RUNS: find THREE OR FOUR of the LONGEST PROPOSED storm/sanitary pipe runs whose callout states a length (e.g. "24.25m-300mmØ STM"). For each, give the label, the stated length in metres, and the drawn endpoints of that run as points. Each point: {"tile": tile number where you see it, "x": 0..1 across that tile, "y": 0..1 down that tile}. Point at the structure centres / pipe ends, not at the text. The endpoint distance must span the FULL stated run — if the two structures are far apart on the sheet, the points must be far apart.',
-    'TASK 2 — WATERMAIN ROUTES: trace each PROPOSED watermain (fire line / domestic service) by diameter, COMPLETE from the street connection / tapping point to the building entry — the route usually crosses several tiles and is much longer than the segment beside its label. Follow the drawn line across tile boundaries; give ordered points along the pipe centreline at the start, at EVERY bend, at every tile crossing, and at the end, in the same {"tile","x","y"} form. A route with only 2-3 points is almost certainly incomplete — re-trace it end to end. Separate diameters (e.g. 150 fire line vs 50 domestic) are separate routes; trace BOTH. Count bends, and count fittings you can actually see (bends, tees, valves, hydrants, risers, One Locks) as specials with names like "150mm bend", "150x50 tee", "valve", "hydrant", "riser", "One Lock".',
+    'TASK 1 — REFERENCE RUNS (calibration): the runs below were already extracted from this drawing. For EACH one you can locate, ground its drawn pipe: give ordered points along the pipe centreline from one structure centre to the other, including every bend in between (not just the endpoints — a bent run measured as a straight chord understates its drawn length). Also read the EXACT stated length from its callout (e.g. 24.25). Only return a ref if you can see both structures it connects; never substitute a different run.',
+    ...(candidateLines.length > 0 ? candidateLines : ['  (no candidates supplied — return no references)']),
+    'Each point: {"tile": tile number where you see it, "x": 0..1 across that tile, "y": 0..1 down that tile}. Point at structure centres / pipe centrelines, not at text.',
     '',
-    'RULES: Only proposed (not EX/existing, not BY CITY) pipework. Never invent a point you cannot see; omit a route or reference you cannot trace confidently. Coordinates must fall inside the tile named. Do not estimate lengths in metres — geometry only.',
+    'TASK 2 — WATERMAIN ROUTES (endpoint-anchored): ' + diameterLine,
+    'Trace each route COMPLETE as an ordered list of NODES from the street connection to the building entry. Node kinds: "connection" (street connection / property-line tie-in), "tapping-sleeve", "valve-chamber", "bfp" (backflow preventer), "tee" (where a smaller service branches off a larger main, e.g. 150x50 tee), "bend", "valve", "hydrant", "riser", "building-entry", "point" (plain tile-crossing point on a straight run). Every node: {"kind": ..., "label": short label if drawn, "tile": n, "x": 0..1, "y": 0..1}. Include a node at the start, at EVERY bend and fitting, at every tile crossing, and at the end. The first node must be the connection/tapping-sleeve/valve-chamber (or the tee, for a branch service that starts at a tee on the larger main); the last node must be the building-entry/riser (or hydrant for a hydrant lead). A route that stops mid-run will be discarded.',
+    'SHARED TRENCH: fire and domestic lines often run parallel in one trench, then the domestic service branches at a tee. If that is what is drawn, trace the shared segment in BOTH routes and put a "tee" node where they split; after the tee, follow each line separately to its own building entry — the branch lengths usually differ. Do NOT copy one diameter\'s route onto the other: if you can only see ONE line, return only that diameter\'s route. Identical routes with no tee node will be rejected as a tracing error.',
+    'Count bends per route, and count fittings you can actually see (bends by diameter, tees, valves, hydrants, risers, One Locks) as specials with names like "150mm bend", "50mm bend", "150x50 tee", "50mm valve", "hydrant", "150mm riser", "One Lock".',
+    '',
+    'RULES: Only proposed (not EX/existing, not BY CITY) pipework. Never invent a point you cannot see; omit a route or reference you cannot trace confidently. Coordinates must fall inside the tile named. Do not estimate route lengths in metres — geometry only.',
     '',
     'Return ONLY JSON:',
-    '{"references":[{"label":"MH8-CBMH6","statedLengthM":24.25,"points":[{"tile":3,"x":0.4,"y":0.6},{"tile":4,"x":0.2,"y":0.55}]}],"routes":[{"diameterMm":150,"points":[{"tile":2,"x":0.1,"y":0.8},{"tile":3,"x":0.5,"y":0.8}],"bends":1,"specials":[{"name":"150mm bend","quantity":1}]}]}',
+    '{"references":[{"ref":0,"statedLengthM":24.25,"points":[{"tile":3,"x":0.4,"y":0.6},{"tile":4,"x":0.2,"y":0.55}]}],"routes":[{"diameterMm":150,"nodes":[{"kind":"connection","tile":2,"x":0.1,"y":0.8},{"kind":"tee","label":"150x50 tee","tile":3,"x":0.5,"y":0.8},{"kind":"building-entry","tile":4,"x":0.3,"y":0.4}],"bends":2,"specials":[{"name":"150mm bend","quantity":2}]}]}',
   ].join('\n');
 }
 
@@ -338,32 +677,88 @@ function stitchRawPoints(raw: unknown, plan: TilePlan): GeoPoint[] {
   return out;
 }
 
-/** Parse + stitch a geometry-pass response. Anything malformed drops out;
- *  calibration gates in deriveWmLengths decide what may price. */
+const NODE_KINDS = new Set<string>([
+  'connection', 'tapping-sleeve', 'valve-chamber', 'bfp', 'tee',
+  'bend', 'valve', 'hydrant', 'riser', 'building-entry', 'point',
+]);
+
+/**
+ * Parse + stitch a v2 geometry-pass response. References are accepted
+ * only against the fact-selected candidates (by index, exact length
+ * verified in the fact window); anything unverified drops out. Routes
+ * carry endpoint-anchored nodes; duplicate consecutive node sightings
+ * (tile overlap) must agree or the duplicate is dropped.
+ */
 export function parseWmGeometryResponse(
   raw: unknown,
   plan: TilePlan,
-): { references: ReferenceRun[]; routes: WmRoute[] } {
+  candidates: ReferenceCandidate[] = [],
+): { references: ReferenceRun[]; routes: WmRoute[]; rejectedReferences: number } {
   const obj = (raw ?? {}) as Record<string, unknown>;
   const references: ReferenceRun[] = [];
+  let rejectedReferences = 0;
+  const seenRefs = new Set<number>();
   if (Array.isArray(obj.references)) {
     for (const r of obj.references as Record<string, unknown>[]) {
-      const points = stitchRawPoints(r?.points, plan);
-      const stated = Number(r?.statedLengthM);
-      if (points.length >= 2 && stated > 0) {
-        references.push({ label: String(r?.label ?? 'reference') + ` ${stated}m`, statedLengthM: stated, points });
+      const candidate = candidates.find((c) => c.index === Number(r?.ref));
+      const points = cleanPolyline(stitchRawPoints(r?.points, plan), plan.tilePx * 0.005);
+      if (!candidate || seenRefs.has(candidate.index) || points.length < 2) {
+        rejectedReferences++;
+        continue;
       }
+      const verifiedLength = verifiedReferenceLength(candidate, r?.statedLengthM);
+      if (verifiedLength === null || verifiedLength < WM_MIN_REFERENCE_LENGTH_M) {
+        rejectedReferences++;
+        continue;
+      }
+      seenRefs.add(candidate.index);
+      references.push({
+        label: `${candidate.label} ${candidate.diameterMm}mm ${verifiedLength}m`,
+        statedLengthM: verifiedLength,
+        points,
+        diameterMm: candidate.diameterMm,
+        system: candidate.system,
+        verified: true,
+      });
     }
   }
   const routes: WmRoute[] = [];
   if (Array.isArray(obj.routes)) {
     for (const r of obj.routes as Record<string, unknown>[]) {
-      const points = stitchRawPoints(r?.points, plan);
       const diameterMm = Number(r?.diameterMm);
-      if (points.length >= 2 && diameterMm > 0) {
+      if (!(diameterMm > 0)) continue;
+      const nodes: WmNode[] = [];
+      if (Array.isArray(r?.nodes)) {
+        for (const n of r.nodes as Record<string, unknown>[]) {
+          const kind = String(n?.kind ?? 'point').toLowerCase();
+          const pt = stitchTilePoint(plan, Number(n?.tile) - 1, Number(n?.x), Number(n?.y));
+          if (!pt) continue;
+          const node: WmNode = {
+            kind: (NODE_KINDS.has(kind) ? kind : 'point') as WmNodeKind,
+            label: typeof n?.label === 'string' ? n.label : undefined,
+            point: pt,
+          };
+          // Overlap duplicate sighting of the same node: merge only if
+          // the sightings agree; a disagreeing duplicate is dropped.
+          const prev = nodes[nodes.length - 1];
+          if (prev && prev.kind === node.kind && prev.label === node.label && node.kind !== 'point') {
+            const agreed = agreeSightings([prev.point, node.point], plan.tilePx * 0.05);
+            if (agreed) prev.point = agreed;
+            continue;
+          }
+          nodes.push(node);
+        }
+      }
+      // v1-shaped points still parse (nodes absent -> endpoint guard off),
+      // but v2 prompt never asks for them.
+      const points = nodes.length >= 2
+        ? cleanPolyline(nodes.map((n) => n.point), plan.tilePx * 0.005)
+        : cleanPolyline(stitchRawPoints(r?.points, plan), plan.tilePx * 0.005);
+      if (points.length >= 2) {
         routes.push({
           diameterMm,
           points,
+          nodes: nodes.length >= 2 ? nodes : undefined,
           bends: Number.isFinite(Number(r?.bends)) ? Number(r.bends) : null,
           specials: Array.isArray(r?.specials)
             ? (r.specials as Record<string, unknown>[])
@@ -374,5 +769,5 @@ export function parseWmGeometryResponse(
       }
     }
   }
-  return { references, routes };
+  return { references, routes, rejectedReferences };
 }

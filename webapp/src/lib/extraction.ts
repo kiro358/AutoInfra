@@ -46,8 +46,9 @@ import { extractPageText, isTextyPage, hasAnnotationForm, countElevationItems, c
 import { verifyStructureProvenance } from './provenance';
 import { assembleTextTakeoff } from './text-takeoff';
 import {
-  wmGeometryNeeded, applyWmGeometry, deriveWmLengths, planTiles,
+  wmGeometryNeeded, applyWmGeometry, deriveWmLengthsDetailed, planTiles,
   buildWmGeometryPrompt, parseWmGeometryResponse, calibrationReport, WM_GEOMETRY_ID,
+  selectReferenceCandidates, wmPromptHash,
 } from './wm-geometry';
 import {
   endpointCaptureNeeded, buildEndpointPrompt, parseEndpointResponse, applyEndpointReads,
@@ -1838,6 +1839,13 @@ async function extractFromPDFInner(
     const tilePlanByPage = (): Map<number, { planned: number; rendered: number | null }> =>
       new Map(tileAcc.plannedPages.map((p, i) => [p.page, { planned: p.planned, rendered: tileAcc.perPageRendered[i] ?? null }]));
 
+    // PR90: S12 Route B firing record for diagnostics — set by
+    // runWmGeometryPass on EVERY hybrid job (fired / withheld / shelved /
+    // not-needed), so the debug bundle always says why WM lengths are or
+    // are not derived. v1 recorded nothing (audit: S12 absent from every
+    // bundle's firing list, fired or not).
+    let wmGeometryFiring: SpecialistFiring | null = null;
+
     // Attach the diagnostics record to finished facts (see diagnostics.ts).
     // Called at each mode's return, after every mutation of the facts.
     const attachDiagnostics = (
@@ -1962,6 +1970,8 @@ async function extractFromPDFInner(
       if (classificationInput?.specialistFirings) {
         Object.assign(specialists, classificationInput.specialistFirings);
       }
+      // PR90: S12 firing/gate state, every job the pass was considered.
+      if (wmGeometryFiring) specialists[WM_GEOMETRY_ID] = wmGeometryFiring;
       // PR80 S13: raster routing firing (routed jobs only; the full
       // decision incl. unrouted jobs rides diagnostics.modelRouting).
       if (rasterRouting?.routed) {
@@ -2509,12 +2519,20 @@ async function extractFromPDFInner(
         factsIn: TakeoffFacts,
         candidatePages: number[],
       ): Promise<TakeoffFacts> => {
-        // PR84: restore the PR77 shelf gate (#105) clobbered by a later
-        // rebase — Route B failed its +-10% bar and stays OFF unless
-        // ENABLE_WM_GEOMETRY_ROUTE_B=true. DISABLE_WM_GEOMETRY (inside
-        // wmGeometryNeeded) still kills all of S12.
-        if (!isWmGeometryRouteBEnabled()) return factsIn;
-        if (!wmGeometryNeeded(factsIn) || candidatePages.length === 0) return factsIn;
+        // PR90 v2: endpoint-anchored shared-trench/branch model,
+        // fact-verified >=3 calibration refs at spread <=7% (uncertain
+        // tier dropped), tee-aware duplicate guard. Gate in perf-wins
+        // (ENABLE_WM_GEOMETRY_ROUTE_B / DISABLE_WM_GEOMETRY_ROUTE_B);
+        // DISABLE_WM_GEOMETRY (inside wmGeometryNeeded) kills all of S12.
+        // Firing state is recorded for diagnostics on every outcome.
+        if (!isWmGeometryRouteBEnabled()) {
+          wmGeometryFiring = { fired: 0, detail: { route_b_shelved: 1 } };
+          return factsIn;
+        }
+        if (!wmGeometryNeeded(factsIn) || candidatePages.length === 0) {
+          wmGeometryFiring = { fired: 0, detail: { route_b_not_needed: 1 } };
+          return factsIn;
+        }
         try {
           // Servicing page = candidate with the most sewer/WM transcript
           // evidence; tile->page via planned counts, fallback first page.
@@ -2547,13 +2565,24 @@ async function extractFromPDFInner(
             dpiByPage: dpiByPage.size > 0 ? dpiByPage : undefined,
           });
           if (tiles.length === 0) return factsIn;
+          const plan = planTiles(dims.width, dims.height, dpi, TILE_PX, TILE_OVERLAP);
+          // PR90 stitch hygiene: render is capped at MAX_TILES_PER_PAGE;
+          // if the cap bites, tile indices stitch to wrong origins
+          // silently (v1 risk). Mismatch = loud withhold, never measure.
+          if (tiles.length !== plan.cols * plan.rows) {
+            wmGeometryFiring = { fired: 0, pages: [page], detail: { tile_plan_mismatch: 1, tiles_rendered: tiles.length, tiles_planned: plan.cols * plan.rows } };
+            factsIn.warnings = [...(factsIn.warnings ?? []),
+              `S12 WM geometry: tile plan mismatch on p${page} (rendered ${tiles.length} tiles, plan ${plan.cols}x${plan.rows}=${plan.cols * plan.rows}) — derived length withheld, watermain length left blank for manual scaling.`];
+            return factsIn;
+          }
           const parts = await uploadTiles(tiles);
           cost.tiles += parts.length;
-          const plan = planTiles(dims.width, dims.height, dpi, TILE_PX, TILE_OVERLAP);
-          const prompt = buildWmGeometryPrompt(projectName, page, parts.length, plan.cols, plan.rows);
+          const candidates = selectReferenceCandidates(factsIn);
+          const blankDiameters = [...new Set(factsIn.watermain.filter((w) => !(w.length > 0)).map((w) => w.pipeDiameter))];
+          const prompt = buildWmGeometryPrompt(projectName, page, parts.length, plan.cols, plan.rows, candidates, blankDiameters);
           const configured = jobModels.transcription;
           const runCall = async (model: string): Promise<string> =>
-            getCachedOrCallLLM(`${sourceHash}_wmgeometry_p${page}::${model}`, prompt, 'transcribe', async () =>
+            getCachedOrCallLLM(`${sourceHash}_wmgeometry_p${page}_${wmPromptHash(prompt, plan)}::${model}`, prompt, 'transcribe', async () =>
               await callWithRetry(async () => {
                 const callStartedAtMs = Date.now();
                 const stream = await aiTranscription.models.generateContentStream({
@@ -2585,15 +2614,32 @@ async function extractFromPDFInner(
               return factsIn;
             }
           }
-          const { references, routes } = parseWmGeometryResponse(tryParseJSONWithRepair(text), plan);
-          const measurements = deriveWmLengths(routes, references);
+          const { references, routes, rejectedReferences } = parseWmGeometryResponse(tryParseJSONWithRepair(text), plan, candidates);
+          const { measurements, withheldRoutes } = deriveWmLengthsDetailed(routes, references);
           const outcome = applyWmGeometry(factsIn, measurements, 'B-tile-grounding');
-          if (outcome.fired === 0) {
-            const report = calibrationReport(references);
+          const report = calibrationReport(references);
+          wmGeometryFiring = {
+            fired: outcome.fired,
+            pages: [page],
+            detail: {
+              route_b_ran: 1,
+              candidates: candidates.length,
+              references_verified: references.length,
+              references_rejected: rejectedReferences,
+              calibration_spread_bp: report.spread == null ? -1 : Math.round(report.spread * 10000),
+              routes: routes.length,
+              measurements: measurements.length,
+              routes_withheld: withheldRoutes.length,
+              ...outcome.detail,
+            },
+          };
+          if (outcome.fired === 0 || withheldRoutes.length > 0) {
             outcome.facts.warnings = [...(outcome.facts.warnings ?? []),
-              `S12 WM geometry: derived length withheld (references=${report.usable}, calibration spread=${report.spread == null ? 'n/a' : (report.spread * 100).toFixed(1) + '%'}, routes=${routes.length}) — watermain length left blank for manual scaling.`];
+              `S12 WM geometry: derived length withheld (fact-verified references=${report.usable}, calibration spread=${report.spread == null ? 'n/a' : (report.spread * 100).toFixed(1) + '%'} (bar <=7%, >=3 refs), routes=${routes.length}` +
+              (withheldRoutes.length > 0 ? `; withheld: ${withheldRoutes.map((w) => `${w.diameterMm}mm — ${w.reason}`).join('; ')}` : '') +
+              `) — watermain length left blank for manual scaling.`];
           }
-          console.log(`      [extraction.ts] S12 WM geometry p${page}: ${references.length} reference(s), ${routes.length} route(s), ${measurements.length} measurement(s), fired=${outcome.fired}.`);
+          console.log(`      [extraction.ts] S12 WM geometry p${page}: ${references.length} verified reference(s) (${rejectedReferences} rejected), ${routes.length} route(s), ${measurements.length} measurement(s), withheld=${withheldRoutes.length}, fired=${outcome.fired}.`);
           return outcome.facts;
         } catch (e) {
           recordCallFailure('S12 WM geometry pass', e);

@@ -253,14 +253,18 @@ export const SPECIALIST_REGISTRY: SpecialistEntry[] = [
     origin: 'PR 77 — pr76 census/design; Keele WM gap ~$43k (lengths not printed, transcripts carry no coordinates)',
     detector:
       'A watermain diameter fact with no stated length on a located servicing sheet. Route A: ' +
-      'positioned-text anchors on text/vector sheets. Route B: one dedicated per-tile coordinate-' +
-      'grounding pass over the servicing page tiles on raster sheets, SHELVED default-off behind ' +
-      'ENABLE_WM_GEOMETRY_ROUTE_B=true (PR77 #105, restored PR84 after a rebase clobbered the gate; ' +
-      'whole-sheet grounding proven ' +
-      'bad, pr76). Calibration: >=2 length-labelled reference runs on the same sheet, spread <=7% ' +
-      'prices, 7-15% prices with loud uncertainty flag, else withhold + flag. Derived lengths ' +
+      'positioned-text anchors on text/vector sheets. Route B (PR90 v2): one dedicated per-tile ' +
+      'endpoint-anchored grounding pass over the servicing page tiles on raster sheets ' +
+      '(connection -> tee -> building entry nodes; shared-trench/branch model; whole-sheet ' +
+      'grounding proven bad, pr76). Kill: DISABLE_WM_GEOMETRY_ROUTE_B or ' +
+      'ENABLE_WM_GEOMETRY_ROUTE_B=false (v1 was shelved default-off, PR77 #105/PR84). ' +
+      'Calibration: >=3 fact-verified length-labelled reference runs (>=10m each, selected from ' +
+      'sewer facts, model only grounds them), spread <=7% prices, else withhold + flag (v1 ' +
+      'priced-uncertain tier dropped). Tee-aware duplicate guard withholds a copy-paste trace; ' +
+      'equal lengths with tee geometry price (shared-trench corpus norm). Derived lengths ' +
       'rounded up, provenance-labelled in AUDIT; stated length always beats derived. Specials from ' +
-      'the same pass cross-checked against route bends; disagreement flags, never invents.',
+      'the same pass cross-checked against route bends; disagreement flags, never invents. ' +
+      'Firing/gate state recorded in diagnostics every job.',
     killSwitchEnv: 'DISABLE_WM_GEOMETRY',
     killSwitchKind: 'disable-when-set',
   },

@@ -113,10 +113,10 @@ describe('S12 v2 tee-aware duplicate guard', () => {
     expect(out.measurements.map((m) => m.diameterMm)).toEqual([150]);
     expect(out.withheldRoutes[0].diameterMm).toBe(50);
   });
-  it('equal lengths WITH tee geometry price (shared-trench norm)', () => {
+  it('equal lengths WITH tee at connection price (parallel lines)', () => {
     const nodes = (endKind: 'building-entry') => [
       { kind: 'connection' as const, point: { x: 0, y: 0 } },
-      { kind: 'tee' as const, label: '150x50 tee', point: { x: 300, y: 0 } },
+      { kind: 'tee' as const, label: '150x50 tee', point: { x: 0, y: 0 } },
       { kind: endKind, point: { x: 430, y: 0 } },
     ];
     const out = deriveWmLengthsDetailed([
@@ -126,6 +126,21 @@ describe('S12 v2 tee-aware duplicate guard', () => {
     expect(out.measurements).toHaveLength(2);
     expect(out.measurements.every((m) => m.lengthM === 43)).toBe(true);
     expect(out.measurements[0].teeExplained).toBe(true);
+  });
+  it('PR92 branch truncation: full-route 50mm trace prices tee->entry only (Keele 43/36)', () => {
+    const nodes = () => [
+      { kind: 'connection' as const, point: { x: 0, y: 0 } },
+      { kind: 'tee' as const, label: '150x50 tee', point: { x: 70, y: 0 } },
+      { kind: 'building-entry' as const, point: { x: 430, y: 0 } },
+    ];
+    const out = deriveWmLengthsDetailed([
+      { diameterMm: 150, points: line(0), nodes: nodes() },
+      { diameterMm: 50, points: line(0), nodes: nodes() },
+    ], refs3);
+    expect(out.measurements.map((m) => [m.diameterMm, m.lengthM])).toEqual([[150, 43], [50, 36]]);
+    const m50 = out.measurements.find((m) => m.diameterMm === 50)!;
+    expect(m50.branchTruncatedM).toBe(7);
+    expect(m50.sharedLengthM).toBe(7);
   });
   it('Keele shape: shared segment + shorter 50mm branch prices both', () => {
     const out = deriveWmLengthsDetailed([

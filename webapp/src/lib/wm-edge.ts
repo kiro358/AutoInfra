@@ -440,43 +440,205 @@ export interface AnchoredMeasurement {
   bends: number;
   maxOffInkFraction: number;
   segments: number;
+  /** PR92: terminal anchor extension along ink, px per end (0 = none). */
+  extensionPx: { start: number; end: number };
+}
+
+/** Nearest ink pixel (gray < 180) within maxDist, or the point itself. */
+export function snapToInk(img: GrayImage, p: GeoPoint, maxDist = 35): GeoPoint {
+  const r = Math.ceil(maxDist);
+  const cx = Math.round(p.x), cy = Math.round(p.y);
+  let best: GeoPoint | null = null;
+  let bestD = Infinity;
+  for (let y = Math.max(0, cy - r); y <= Math.min(img.height - 1, cy + r); y++) {
+    for (let x = Math.max(0, cx - r); x <= Math.min(img.width - 1, cx + r); x++) {
+      if (img.data[y * img.width + x] >= 180) continue;
+      const d = Math.hypot(x - p.x, y - p.y);
+      if (d < bestD) { bestD = d; best = { x, y }; }
+    }
+  }
+  return best && bestD <= maxDist ? best : p;
+}
+
+/**
+ * PR92 — extend a terminal anchor along ink to the true terminus.
+ *
+ * Live Keele (PR91 #120): 150mm measured 37m both runs vs desired 43m
+ * with calibration spread 1.0-2.2% — anchors stop short (property
+ * line / valve chamber instead of the tapping sleeve on the existing
+ * main; building wall instead of the riser). The model names the
+ * terminus kind correctly but places the point inside the route.
+ *
+ * Walk the skeleton in a local window from the anchor, heading away
+ * from the route interior, bridging dash gaps in a forward cone.
+ * Accept only a genuine terminus: ink ends, or a T-junction with no
+ * straight continuation (pipe meeting the existing main / riser
+ * stub), within maxExtendPx. Crossings (sewer/property lines crossing
+ * the route) have a straight continuation and are walked through.
+ * Hitting the bound, losing the ink, or reversing rejects the
+ * extension (returns null) — fail-closed, anchor unchanged.
+ */
+export function extendAnchorAlongInk(
+  img: GrayImage,
+  anchor: GeoPoint,
+  interior: GeoPoint,
+  maxExtendPx = 160,
+): { point: GeoPoint; extensionPx: number; reason: 'terminus' | 'junction' } | null {
+  const dx = anchor.x - interior.x, dy = anchor.y - interior.y;
+  const dl = Math.hypot(dx, dy);
+  if (dl < 20) return null;
+  let heading = { x: dx / dl, y: dy / dl };
+  const half = maxExtendPx + 60;
+  const x0 = Math.max(0, Math.floor(anchor.x - half));
+  const y0 = Math.max(0, Math.floor(anchor.y - half));
+  const x1 = Math.min(img.width, Math.ceil(anchor.x + half));
+  const y1 = Math.min(img.height, Math.ceil(anchor.y + half));
+  const w = x1 - x0, h = y1 - y0;
+  if (w < 10 || h < 10) return null;
+  const crop: GrayImage = { width: w, height: h, data: new Uint8Array(w * h) };
+  for (let y = 0; y < h; y++)
+    crop.data.set(img.data.subarray((y0 + y) * img.width + x0, (y0 + y) * img.width + x1), y * w);
+  const skeleton = thinZhangSuen(binarize(crop), w, h);
+  const startLocal = snapToSkeleton(skeleton, w, h, { x: anchor.x - x0, y: anchor.y - y0 }, 35);
+  if (!startLocal) return null;
+  let cur = startLocal;
+  const visited = new Set<number>([cur.y * w + cur.x]);
+  let travelled = 0;
+  const neighbours = (p: GeoPoint): GeoPoint[] => {
+    const out: GeoPoint[] = [];
+    for (let oy = -1; oy <= 1; oy++) for (let ox = -1; ox <= 1; ox++) {
+      if (ox === 0 && oy === 0) continue;
+      const nx = p.x + ox, ny = p.y + oy;
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+      if (skeleton[ny * w + nx]) out.push({ x: nx, y: ny });
+    }
+    return out;
+  };
+  for (let step = 0; step < maxExtendPx * 2; step++) {
+    const all = neighbours(cur);
+    const fresh = all.filter((n) => !visited.has(n.y * w + n.x));
+    const aligned = fresh
+      .map((n) => {
+        const vx = n.x - cur.x, vy = n.y - cur.y;
+        const vl = Math.hypot(vx, vy) || 1;
+        return { n, vl, align: (vx * heading.x + vy * heading.y) / vl };
+      })
+      .sort((a, b) => b.align - a.align);
+    const straight = aligned.find((a) => a.align > 0.7);
+    // T-junction terminus: side ink exists but nothing continues
+    // straight — the pipe meets a main/wall here. Only after real
+    // travel, so a crossing at the anchor itself does not stop us.
+    if (travelled >= 40 && all.length === 3) {
+      return {
+        point: { x: cur.x + x0, y: cur.y + y0 },
+        extensionPx: travelled,
+        reason: 'junction',
+      };
+    }
+    const next = aligned.find((a) => a.align > 0.25);
+    if (!next) {
+      // Dash gap: search a forward cone for the next skeleton pixel.
+      let gap: GeoPoint | null = null;
+      let gapD = Infinity;
+      for (let oy = -45; oy <= 45; oy++) for (let ox = -45; ox <= 45; ox++) {
+        const nx = cur.x + ox, ny = cur.y + oy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        if (!skeleton[ny * w + nx] || visited.has(ny * w + nx)) continue;
+        const d = Math.hypot(ox, oy);
+        if (d < 4 || d > 45) continue;
+        if ((ox * heading.x + oy * heading.y) / d < 0.8) continue;
+        if (d < gapD) { gapD = d; gap = { x: nx, y: ny }; }
+      }
+      if (!gap) {
+        // Ink truly ends.
+        if (travelled >= 25) {
+          return {
+            point: { x: cur.x + x0, y: cur.y + y0 },
+            extensionPx: travelled,
+            reason: 'terminus',
+          };
+        }
+        return null;
+      }
+      travelled += gapD;
+      if (travelled > maxExtendPx) return null;
+      cur = gap;
+      visited.add(cur.y * w + cur.x);
+      continue;
+    }
+    travelled += next.vl;
+    if (travelled > maxExtendPx) return null;
+    const vx = next.n.x - cur.x, vy = next.n.y - cur.y;
+    const vl = Math.hypot(vx, vy) || 1;
+    // Smooth heading so a bend in the tail can be followed, but a
+    // reversal onto a parallel line cannot.
+    heading = {
+      x: heading.x * 0.85 + (vx / vl) * 0.15,
+      y: heading.y * 0.85 + (vy / vl) * 0.15,
+    };
+    const hl = Math.hypot(heading.x, heading.y) || 1;
+    heading = { x: heading.x / hl, y: heading.y / hl };
+    cur = next.n;
+    visited.add(cur.y * w + cur.x);
+  }
+  return null;
 }
 
 /**
  * Measure a route/reference through ordered anchor points by geodesic
  * ink-following between consecutive anchors. Any segment failing
  * (off-ink) fails the whole measurement — fail-closed.
+ *
+ * PR92: anchors snap to ink; terminal anchors extend along ink to
+ * the true terminus (extendAnchorAlongInk); length is segment-fitted
+ * per anchor segment with anchor vertices preserved — whole-route
+ * DP simplification cut corners at bend anchors and biased Keele
+ * short, while raw ink path wanders (+12%, pr91 prototype).
  */
 export function measureAnchoredRoute(
   img: GrayImage,
-  anchors: GeoPoint[],
-  opts: { penalty?: number; maxOffInkFraction?: number } = {},
+  anchorsIn: GeoPoint[],
+  opts: { penalty?: number; maxOffInkFraction?: number; extendTermini?: boolean; extendStart?: boolean; extendEnd?: boolean; simplifyEpsilon?: number } = {},
 ): AnchoredMeasurement | null {
-  if (anchors.length < 2) return null;
+  if (anchorsIn.length < 2) return null;
+  const anchors = anchorsIn.map((p) => snapToInk(img, p));
+  const extensionPx = { start: 0, end: 0 };
+  if (opts.extendTermini !== false) {
+    const interiorFor = (fromStart: boolean): GeoPoint => {
+      const term = fromStart ? anchors[0] : anchors[anchors.length - 1];
+      const seq = fromStart ? anchors.slice(1) : anchors.slice(0, -1).reverse();
+      return seq.find((p) => Math.hypot(p.x - term.x, p.y - term.y) >= 50) ?? seq[0];
+    };
+    if (opts.extendStart !== false) {
+      const extStart = extendAnchorAlongInk(img, anchors[0], interiorFor(true));
+      if (extStart) { anchors[0] = extStart.point; extensionPx.start = extStart.extensionPx; }
+    }
+    if (opts.extendEnd !== false) {
+      const extEnd = extendAnchorAlongInk(img, anchors[anchors.length - 1], interiorFor(false));
+      if (extEnd) { anchors[anchors.length - 1] = extEnd.point; extensionPx.end = extEnd.extensionPx; }
+    }
+  }
   const points: GeoPoint[] = [];
-  let lengthPx = 0;
+  let fitted = 0;
   let maxOff = 0;
   for (let i = 1; i < anchors.length; i++) {
     const seg = followGeodesic(img, anchors[i - 1], anchors[i], opts);
     if (!seg) return null;
-    lengthPx += seg.lengthPx;
     maxOff = Math.max(maxOff, seg.offInkFraction);
-    for (const p of seg.points) {
+    const segFit = simplifyPolyline(seg.points, opts.simplifyEpsilon ?? 10);
+    for (let j = 1; j < segFit.length; j++)
+      fitted += Math.hypot(segFit[j].x - segFit[j - 1].x, segFit[j].y - segFit[j - 1].y);
+    for (const p of segFit) {
       const last = points[points.length - 1];
       if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 1) points.push(p);
     }
   }
-  const simplified = simplifyPolyline(points, 10);
-  let fitted = 0;
-  for (let i = 1; i < simplified.length; i++)
-    fitted += Math.hypot(simplified[i].x - simplified[i-1].x, simplified[i].y - simplified[i-1].y);
   return {
-    points: simplified,
-    // Segment-fitted length: raw ink path wanders (+12% on speckled
-    // trench, pr91 prototype); DP-simplified polyline is the measure.
+    points,
     lengthPx: fitted,
-    bends: countBends(simplified),
+    bends: countBends(simplifyPolyline(points, 20)),
     maxOffInkFraction: maxOff,
     segments: anchors.length - 1,
+    extensionPx,
   };
 }

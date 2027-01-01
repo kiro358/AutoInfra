@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   binarize, thinZhangSuen, followSkeleton, followVectorGraph, countBends,
+  extendAnchorAlongInk, measureAnchoredRoute,
   type GrayImage,
 } from './wm-edge';
 
@@ -63,5 +64,35 @@ describe('wm-edge Route V (vector graph following)', () => {
       { a: { x: 100, y: 100 }, b: { x: 110, y: 100 } },
     ];
     expect(followVectorGraph(segs, { x: 0, y: 0 }, { x: 110, y: 100 })).toBeNull();
+  });
+});
+
+describe('PR92 terminal anchor extension', () => {
+  it('extends a short anchor west to the T-junction with the existing main', () => {
+    // Existing main vertical x=20; proposed pipe horizontal y=50 x=20..200.
+    const g = img(240, 120, (x, y) =>
+      (x >= 19 && x <= 21 && y >= 10 && y <= 90) ||
+      (y >= 49 && y <= 51 && x >= 20 && x <= 200));
+    const ext = extendAnchorAlongInk(g, { x: 90, y: 50 }, { x: 200, y: 50 });
+    expect(ext).not.toBeNull();
+    expect(ext!.point.x).toBeLessThan(35);
+    expect(ext!.extensionPx).toBeGreaterThan(40);
+  });
+  it('rejects extension that runs past the bound (no terminus)', () => {
+    const g = img(600, 120, (x, y) => y >= 49 && y <= 51 && x >= 0 && x <= 590);
+    expect(extendAnchorAlongInk(g, { x: 300, y: 50 }, { x: 590, y: 50 })).toBeNull();
+  });
+  it('measureAnchoredRoute extends termini and reports extensionPx', () => {
+    const g = img(320, 140, (x, y) =>
+      (x >= 19 && x <= 21 && y >= 10 && y <= 110) ||
+      (y >= 69 && y <= 71 && x >= 20 && x <= 260) ||
+      (x >= 259 && x <= 261 && y >= 30 && y <= 70));
+    const m = measureAnchoredRoute(g, [{ x: 90, y: 70 }, { x: 260, y: 70 }]);
+    expect(m).not.toBeNull();
+    expect(m!.extensionPx.start).toBeGreaterThan(40);
+    expect(m!.lengthPx).toBeGreaterThan(220);
+    const noExt = measureAnchoredRoute(g, [{ x: 90, y: 70 }, { x: 260, y: 70 }],
+      { extendTermini: false });
+    expect(noExt!.lengthPx).toBeLessThan(m!.lengthPx);
   });
 });

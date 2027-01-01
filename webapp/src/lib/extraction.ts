@@ -2529,9 +2529,11 @@ async function extractFromPDFInner(
         // Firing state is recorded for diagnostics on every outcome.
         // PR91: deterministic edge following replaces model tracing.
         // The vision pass supplies anchors only; lengths are measured
-        // on ink (wm-edge geodesic). Kill: DISABLE_WM_EDGE_FOLLOWING
-        // restores the PR90 shelf (ENABLE_WM_GEOMETRY_ROUTE_B=true
-        // re-enables model tracing explicitly).
+        // on ink (wm-edge geodesic). PR92 (Kiro decision 2027-01-01):
+        // edge following stays ON by default — do NOT shelf — with
+        // terminal anchor extension to true termini, branch-service
+        // tee truncation, and derived-length AUDIT provenance.
+        // Kill switch: DISABLE_WM_EDGE_FOLLOWING=true.
         const edgeMode = process.env.DISABLE_WM_EDGE_FOLLOWING !== 'true';
         if (!edgeMode && !isWmGeometryRouteBEnabled()) {
           wmGeometryFiring = { fired: 0, detail: { route_b_shelved: 1 } };
@@ -2634,9 +2636,8 @@ async function extractFromPDFInner(
               return factsIn;
             }
             const sc = gray.scale;
-            const measure = (pts: { x: number; y: number }[]) =>
-              measureAnchoredRoute(gray, pts.map((pt) => ({ x: pt.x * sc, y: pt.y * sc })));
             let edgeRefs = 0, edgeRoutes = 0, edgeDropped = 0;
+            let edgeExtStartPx = 0, edgeExtEndPx = 0;
             // Calibration refs keep the model polyline (PR90: spread
             // 0.3-1.0% solved; edge-measured refs spread 14.3% live
             // PR91 keele1 — anchor error dominates short refs). Scale
@@ -2647,12 +2648,37 @@ async function extractFromPDFInner(
             });
             routes = routes.flatMap((r) => {
               const anchors = r.nodes && r.nodes.length >= 2 ? r.nodes.map((n) => n.point) : r.points;
-              const m = measure(anchors);
+              // PR92: extend terminal anchors along ink to true
+              // termini, except a branch service starting at its tee
+              // (extending west would re-enter the shared main).
+              const startKind = r.nodes?.[0]?.kind;
+              const m = measureAnchoredRoute(
+                gray,
+                anchors.map((pt) => ({ x: pt.x * sc, y: pt.y * sc })),
+                { extendStart: startKind !== 'tee' },
+              );
               if (!m) { edgeDropped++; return []; }
               edgeRoutes++;
-              return [{ ...r, points: m.points, bends: m.bends }];
+              edgeExtStartPx = Math.max(edgeExtStartPx, Math.round(m.extensionPx.start));
+              edgeExtEndPx = Math.max(edgeExtEndPx, Math.round(m.extensionPx.end));
+              return [{
+                ...r,
+                points: m.points,
+                bends: m.bends,
+                // Node points in the same gray-px units as route
+                // points (tee projection / shared decomposition).
+                nodes: r.nodes?.map((n) => ({
+                  ...n,
+                  point: { x: n.point.x * sc, y: n.point.y * sc },
+                })),
+                edgeExtensionPx: m.extensionPx,
+              }];
             });
-            edgeDetail = { edge_following: 1, edge_refs: edgeRefs, edge_routes: edgeRoutes, edge_dropped: edgeDropped };
+            edgeDetail = {
+              edge_following: 1, edge_refs: edgeRefs, edge_routes: edgeRoutes,
+              edge_dropped: edgeDropped,
+              edge_ext_start_px: edgeExtStartPx, edge_ext_end_px: edgeExtEndPx,
+            };
             console.log(`      [extraction.ts] S12 edge following p${page}: refs=${edgeRefs} routes=${edgeRoutes} dropped=${edgeDropped} gray=${gray.width}x${gray.height} scale=${sc.toFixed(3)}`);
           }
           const { measurements, withheldRoutes } = deriveWmLengthsDetailed(routes, references);

@@ -88,6 +88,8 @@ export interface WmRoute {
   /** Fitting counts read on the same pass (specials verification). */
   specials?: { name: string; quantity: number }[];
   bends?: number | null;
+  /** PR92: terminal anchor extension along ink (px, route units). */
+  edgeExtensionPx?: { start: number; end: number };
 }
 
 export interface WmMeasurement {
@@ -106,6 +108,11 @@ export interface WmMeasurement {
   teeExplained?: boolean;
   startKind?: string;
   endKind?: string;
+  /** PR92 provenance: shared connection->tee segment excluded from a
+   * branch service length (pipe exists only after the tee), and
+   * terminal anchor extension along ink in metres. */
+  branchTruncatedM?: number;
+  extensionM?: { start: number; end: number };
 }
 
 export interface Calibration {
@@ -290,16 +297,28 @@ export function routeOverlapFraction(a: GeoPoint[], b: GeoPoint[], tol: number):
   return near / samples.length;
 }
 
-/** Length along route up to its tee node, or null when no tee node. */
+/** Length along the measured route up to its tee node (projected onto
+ * the route polyline, same units), or null when no tee node. PR92:
+ * previously measured on the node polyline, whose units differ from
+ * edge-measured route points (KeeleC shared 40.8m > raw 36.7m). */
 function teePosition(route: WmRoute): { atM: number; totalM: number } | null {
   if (!route.nodes || route.nodes.length === 0) return null;
-  const teeIdx = route.nodes.findIndex((n) => n.kind === 'tee');
-  if (teeIdx < 0) return null;
-  const pts = route.nodes.map((n) => n.point);
-  return {
-    atM: polylineLength(pts.slice(0, teeIdx + 1)),
-    totalM: polylineLength(pts),
-  };
+  const tee = route.nodes.find((n) => n.kind === 'tee');
+  if (!tee || route.points.length < 2) return null;
+  let bestDist = Infinity;
+  let bestAt = 0;
+  let acc = 0;
+  for (let i = 1; i < route.points.length; i++) {
+    const a = route.points[i - 1], b = route.points[i];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 === 0 ? 0 : Math.max(0, Math.min(1,
+      ((tee.point.x - a.x) * dx + (tee.point.y - a.y) * dy) / len2));
+    const d = Math.hypot(tee.point.x - (a.x + t * dx), tee.point.y - (a.y + t * dy));
+    if (d < bestDist) { bestDist = d; bestAt = acc + t * Math.sqrt(len2); }
+    acc += Math.sqrt(len2);
+  }
+  return { atM: bestAt, totalM: acc };
 }
 
 export interface DeriveResult {
@@ -410,6 +429,34 @@ export function deriveWmLengthsDetailed(routes: WmRoute[], references: Reference
     }
   }
 
+  // PR92 branch truncation: the smaller service pipe physically exists
+  // only after its tee on the larger main (Keele desired 150mm 43m /
+  // 50mm 36m; live full-route traces priced the 50mm at 41m including
+  // the shared connection->tee segment). When a tee node sits on the
+  // smaller route (or on the larger route, projected across) with a
+  // larger route present, the smaller length is tee->entry only. A
+  // route already traced from the tee (tee at start) is unchanged.
+  const truncated = new Map<number, number>();
+  for (const u of unique) {
+    const larger = unique.find((o) => o.route.diameterMm > u.route.diameterMm);
+    if (!larger) continue;
+    let tee = teePosition(u.route);
+    if (!tee) {
+      const largerTee = larger.route.nodes?.find((n) => n.kind === 'tee');
+      if (largerTee) tee = teePosition({ ...u.route, nodes: [largerTee] });
+    }
+    if (!tee) continue;
+    const atM = tee.atM / calib.unitsPerMetre;
+    const branchM = u.rawM - atM;
+    if (atM > 1 && branchM >= 2) {
+      truncated.set(u.route.diameterMm, Math.round(atM * 10) / 10);
+      shared.set(u.route.diameterMm, {
+        sharedM: atM, branchM, tee: true,
+      });
+      u.rawM = branchM;
+    }
+  }
+
   const measurements: WmMeasurement[] = [];
   for (const u of unique) {
     if (dropped.has(u.route.diameterMm)) continue;
@@ -428,6 +475,13 @@ export function deriveWmLengthsDetailed(routes: WmRoute[], references: Reference
       teeExplained: sh?.tee,
       startKind: u.route.nodes?.[0]?.kind,
       endKind: u.route.nodes?.[u.route.nodes.length - 1]?.kind,
+      branchTruncatedM: truncated.get(u.route.diameterMm),
+      extensionM: u.route.edgeExtensionPx
+        ? {
+            start: Math.round((u.route.edgeExtensionPx.start / calib.unitsPerMetre) * 10) / 10,
+            end: Math.round((u.route.edgeExtensionPx.end / calib.unitsPerMetre) * 10) / 10,
+          }
+        : undefined,
     });
   }
   return { measurements, withheldRoutes };
@@ -572,9 +626,15 @@ export function applyWmGeometry(
       ? ` Shared trench ${m.sharedLengthM}m + branch ${m.branchLengthM}m${m.teeExplained ? ' (tee node on route)' : ''}.`
       : '';
     const anchorNote = m.startKind ? ` Anchors ${m.startKind} -> ${m.endKind}.` : '';
+    const truncNote = m.branchTruncatedM
+      ? ` Branch service: shared connection->tee segment ${m.branchTruncatedM}m excluded (pipe starts at tee).`
+      : '';
+    const extNote = m.extensionM && (m.extensionM.start > 0 || m.extensionM.end > 0)
+      ? ` Terminal anchors extended along ink to true termini (+${m.extensionM.start}m start, +${m.extensionM.end}m end, derived).`
+      : '';
     target.source = {
       method: 'derived',
-      evidence: `S12 ${route}: route ${m.routeVertices} vertices, calibration spread ${(m.calibrationSpread * 100).toFixed(1)}% from ${m.references.join(', ')}.${sharedNote}${anchorNote}`,
+      evidence: `S12 ${route}: route ${m.routeVertices} vertices, calibration spread ${(m.calibrationSpread * 100).toFixed(1)}% from ${m.references.join(', ')}.${sharedNote}${anchorNote}${truncNote}${extNote}`,
       producer: WM_GEOMETRY_ID,
     };
     fired++;
@@ -592,7 +652,7 @@ export function applyWmGeometry(
         `Length of the ${target.sizeAndType} watermain derived by scaling the drawn route ` +
         `(${route === 'A-text-anchors' ? 'text-layer anchors' : 'per-tile coordinate grounding, endpoint-anchored'}), ` +
         `calibrated against fact-verified references ${m.references.join(', ')} (spread ${(m.calibrationSpread * 100).toFixed(1)}%). ` +
-        `Raw ${m.rawLengthM.toFixed(1)}m, rounded up to ${m.lengthM}m.${sharedNote}${anchorNote}`,
+        `Raw ${m.rawLengthM.toFixed(1)}m, rounded up to ${m.lengthM}m.${sharedNote}${anchorNote}${truncNote}${extNote} Derived length — verify termini (connection/tee to riser) against the plan.`,
       defaultApplied: { value: m.lengthM, source: `derived: S12 WM geometry v2 (${route})` },
     });
     // Specials from the same pass: add only families not already captured.
@@ -657,9 +717,9 @@ export function buildWmGeometryPrompt(
     '',
     'TASK 2 — WATERMAIN ROUTES (endpoint-anchored): ' + diameterLine,
     'Trace each route COMPLETE as an ordered list of NODES from the street connection to the building entry. Node kinds: "connection" (street connection / property-line tie-in), "tapping-sleeve", "valve-chamber", "bfp" (backflow preventer), "tee" (where a smaller service branches off a larger main, e.g. 150x50 tee), "bend", "valve", "hydrant", "riser", "building-entry", "point" (plain tile-crossing point on a straight run). Every node: {"kind": ..., "label": short label if drawn, "tile": n, "x": 0..1, "y": 0..1}. Include a node at the start, at EVERY bend and fitting, at every tile crossing, and at the end. The first node must be the connection/tapping-sleeve/valve-chamber (or the tee, for a branch service that starts at a tee on the larger main); the last node must be the building-entry/riser (or hydrant for a hydrant lead). A route that stops mid-run will be discarded.',
-    'SHARED TRENCH: fire and domestic lines often run parallel in one trench, then the domestic service branches at a tee. If that is what is drawn, trace the shared segment in BOTH routes and put a "tee" node where they split; after the tee, follow each line separately to its own building entry — the branch lengths usually differ. A tee node is MANDATORY on both routes whenever they share any segment: shared routes returned without a tee node are rejected as a copy-paste tracing error and the smaller diameter is withheld. Do NOT copy one diameter\'s route onto the other: if you can only see ONE line, return only that diameter\'s route.',
-    'COMPLETE ROUTE: trace from the existing street watermain / property-line connection — including the street-side segment through the tapping sleeve, valve chamber and BFP — all the way to the building entry and, if the line continues inside, to the riser. Do not start at the tapping sleeve if drawn pipe exists before it, and do not stop at the building wall if the line continues. The route usually crosses several tiles and is much longer than the segment beside its label; follow the drawn line across tile boundaries and re-trace end to end if your nodes span only part of the sheet.',
-    'Count bends per route: every direction change on that diameter is a bend (a 90-degree turn built from two 45-degree fittings counts as 2). Count fittings you can actually see (bends by diameter, tees, valves, hydrants, risers, One Locks) as specials with names like "150mm bend", "50mm bend", "150x50 tee", "50mm valve", "hydrant", "150mm riser", "One Lock".',
+    'SHARED TRENCH / BRANCH SERVICE: a smaller domestic service usually branches off the larger fire main at a tee (e.g. 150x50 tee near the valve chamber/BFP). The smaller pipe exists ONLY after that tee: trace the smaller route starting AT the tee node (first node kind "tee"), then to its building entry/riser — do NOT trace the shared connection-to-tee segment in the smaller route. Put the same "tee" node on the larger route where the branch splits. A tee node is MANDATORY whenever a smaller service branches off a larger main: routes returned without it are rejected as a copy-paste tracing error and the smaller diameter is withheld. Only if BOTH diameters are drawn as separate parallel lines from the connection itself do both routes start at the connection. Do NOT copy one diameter\'s route onto the other: if you can only see ONE line, return only that diameter\'s route.',
+    'COMPLETE ROUTE — TERMINI AT THE EXTREMES: the first node goes ON the existing street watermain at the tapping sleeve/connection point itself, not at the property line, valve chamber or BFP (those are intermediate nodes). The last node goes at the riser INSIDE the building wall (mechanical room), not at the outside wall face and not beside the diameter label/leader. Include the street-side segment through the tapping sleeve, valve chamber and BFP, and the entry stub through the wall to the riser. The route usually crosses several tiles and is much longer than the segment beside its label; follow the drawn line across tile boundaries and re-trace end to end if your nodes span only part of the sheet.',
+    'Count bends per route: every direction change on that diameter is a bend, including the turn at the tee where a branch service leaves the main and the turn at the building entry/riser (a 90-degree turn built from two 45-degree fittings counts as 2). Count fittings you can actually see (bends by diameter, tees, valves, hydrants, risers, One Locks) as specials with names like "150mm bend", "50mm bend", "150x50 tee", "50mm valve", "hydrant", "150mm riser", "One Lock".',
     '',
     'RULES: Only proposed (not EX/existing, not BY CITY) pipework. Never invent a point you cannot see; omit a route or reference you cannot trace confidently. Coordinates must fall inside the tile named. Do not estimate route lengths in metres — geometry only.',
     '',

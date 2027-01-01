@@ -410,13 +410,14 @@ export function deriveWmLengthsDetailed(routes: WmRoute[], references: Reference
       // (branch point) — the shared segment is connection->tee, branches
       // after it may still coincide on a parallel-trench drawing.
       const teeExplained = teeA !== null || teeB !== null;
-      const sharedM = overlap * smaller.rawM;
-      shared.set(smaller.route.diameterMm, {
-        sharedM, branchM: Math.max(0, smaller.rawM - sharedM), tee: teeExplained,
-      });
-      shared.set(larger.route.diameterMm, {
-        sharedM, branchM: Math.max(0, larger.rawM - sharedM), tee: teeExplained,
-      });
+      // PR92: shared/branch decomposition comes only from the tee
+      // position (branch truncation below), never from overlap
+      // fraction — overlap-derived metres misled AUDIT provenance
+      // (Keele run1: "shared 30.3m + branch 0m" on a 31m branch).
+      if (teeExplained) {
+        shared.set(smaller.route.diameterMm, { sharedM: 0, branchM: smaller.rawM, tee: true });
+        shared.set(larger.route.diameterMm, { sharedM: 0, branchM: larger.rawM, tee: true });
+      }
       if (!teeExplained) {
         dropped.add(smaller.route.diameterMm);
         withheldRoutes.push({
@@ -451,7 +452,12 @@ export function deriveWmLengthsDetailed(routes: WmRoute[], references: Reference
     if (atM > 1 && branchM >= 2) {
       truncated.set(u.route.diameterMm, Math.round(atM * 10) / 10);
       shared.set(u.route.diameterMm, {
-        sharedM: atM, branchM, tee: true,
+        sharedM: Math.round(atM * 10) / 10, branchM: Math.round(branchM * 10) / 10, tee: true,
+      });
+      shared.set(larger.route.diameterMm, {
+        sharedM: Math.round(atM * 10) / 10,
+        branchM: Math.round(Math.max(0, larger.rawM - atM) * 10) / 10,
+        tee: true,
       });
       u.rawM = branchM;
     }
@@ -622,7 +628,7 @@ export function applyWmGeometry(
     };
     if (blanks.length === 0) watermain.push(target);
     target.length = m.lengthM;
-    const sharedNote = m.sharedLengthM !== undefined
+    const sharedNote = m.sharedLengthM !== undefined && m.sharedLengthM > 0
       ? ` Shared trench ${m.sharedLengthM}m + branch ${m.branchLengthM}m${m.teeExplained ? ' (tee node on route)' : ''}.`
       : '';
     const anchorNote = m.startKind ? ` Anchors ${m.startKind} -> ${m.endKind}.` : '';

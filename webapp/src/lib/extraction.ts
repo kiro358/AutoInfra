@@ -2637,7 +2637,7 @@ async function extractFromPDFInner(
             }
             const sc = gray.scale;
             let edgeRefs = 0, edgeRoutes = 0, edgeDropped = 0;
-            let edgeExtStartPx = 0, edgeExtEndPx = 0;
+            let edgeExtStartPx = 0, edgeExtEndPx = 0, edgeTeeExtPx = -1;
             // Calibration refs keep the model polyline (PR90: spread
             // 0.3-1.0% solved; edge-measured refs spread 14.3% live
             // PR91 keele1 — anchor error dominates short refs). Scale
@@ -2663,6 +2663,7 @@ async function extractFromPDFInner(
               if (!m) { edgeDropped++; return []; }
               edgeRoutes++;
               edgeExtStartPx = Math.max(edgeExtStartPx, Math.round(m.extensionPx.start));
+              if (startKind === 'tee') edgeTeeExtPx = Math.round(m.extensionPx.start);
               edgeExtEndPx = Math.max(edgeExtEndPx, Math.round(m.extensionPx.end));
               return [{
                 ...r,
@@ -2683,7 +2684,7 @@ async function extractFromPDFInner(
             edgeDetail = {
               edge_following: 1, edge_refs: edgeRefs, edge_routes: edgeRoutes,
               edge_dropped: edgeDropped,
-              edge_ext_start_px: edgeExtStartPx, edge_ext_end_px: edgeExtEndPx,
+              edge_ext_start_px: edgeExtStartPx, edge_ext_end_px: edgeExtEndPx, edge_tee_ext_px: edgeTeeExtPx,
             };
             console.log(`      [extraction.ts] S12 edge following p${page}: refs=${edgeRefs} routes=${edgeRoutes} dropped=${edgeDropped} gray=${gray.width}x${gray.height} scale=${sc.toFixed(3)}`);
           }

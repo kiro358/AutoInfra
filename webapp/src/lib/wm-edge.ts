@@ -526,19 +526,16 @@ export function extendAnchorAlongInk(
   // into the shared main. Only a misplaced tee (plain line ink)
   // extends, and only a junction accepts (never a dash terminus).
   if (opts.junctionOnly) {
-    let deg = 0;
-    for (let oy = -6; oy <= 6; oy++) for (let ox = -6; ox <= 6; ox++) {
-      const nx = startLocal.x + ox, ny = startLocal.y + oy;
-      if (nx < 0 || ny < 0 || nx >= w || ny >= h || !skeleton[ny * w + nx]) continue;
-      let n = 0;
-      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-        if (dx === 0 && dy === 0) continue;
-        const px = nx + dx, py = ny + dy;
-        if (px >= 0 && py >= 0 && px < w && py < h && skeleton[py * w + px]) n++;
-      }
-      if (n >= 3) deg = Math.max(deg, n);
+    // Exact snapped pixel only: a +-6px window false-positived on
+    // dashed linework/text near the misplaced tee (Keele PR93 live:
+    // 50mm ext start 0 both runs, length stuck 28m).
+    let n = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      const px = startLocal.x + dx, py = startLocal.y + dy;
+      if (px >= 0 && py >= 0 && px < w && py < h && skeleton[py * w + px]) n++;
     }
-    if (deg >= 3) return null;
+    if (n >= 3) return null;
   }
   let cur = startLocal;
   const visited = new Set<number>([cur.y * w + cur.x]);
@@ -567,7 +564,8 @@ export function extendAnchorAlongInk(
     // T-junction terminus: side ink exists but nothing continues
     // straight — the pipe meets a main/wall here. Only after real
     // travel, so a crossing at the anchor itself does not stop us.
-    if (travelled >= (opts.junctionOnly ? 15 : 40) && all.length === 3) {
+    if (travelled >= (opts.junctionOnly ? 15 : 40) &&
+        (opts.junctionOnly ? all.length >= 3 : all.length === 3)) {
       return {
         point: { x: cur.x + x0, y: cur.y + y0 },
         extensionPx: travelled,

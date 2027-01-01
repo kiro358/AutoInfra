@@ -23,16 +23,15 @@ describe('PR84 resolveBatchConcurrency', () => {
   });
 });
 
-describe('PR90 S12 Route B v2 gate (default on, kill switch)', () => {
-  it('is on by default (v2 verdict-bar live proof path)', () => {
-    expect(isWmGeometryRouteBEnabled({})).toBe(true);
-    expect(isWmGeometryRouteBEnabled({ ENABLE_WM_GEOMETRY_ROUTE_B: 'true' })).toBe(true);
-  });
-  it('kill switch and explicit false shelve it', () => {
+describe('PR90 S12 Route B shelf gate (verdict bar failed live)', () => {
+  it('is off by default and for every value except exact true', () => {
+    expect(isWmGeometryRouteBEnabled({})).toBe(false);
     expect(isWmGeometryRouteBEnabled({ ENABLE_WM_GEOMETRY_ROUTE_B: 'false' })).toBe(false);
-    expect(isWmGeometryRouteBEnabled({ DISABLE_WM_GEOMETRY_ROUTE_B: 'true' })).toBe(false);
-    expect(isWmGeometryRouteBEnabled({ DISABLE_WM_GEOMETRY_ROUTE_B: '1' })).toBe(false);
-    expect(isWmGeometryRouteBEnabled({ DISABLE_WM_GEOMETRY_ROUTE_B: 'false' })).toBe(true);
+    expect(isWmGeometryRouteBEnabled({ ENABLE_WM_GEOMETRY_ROUTE_B: '1' })).toBe(false);
+    expect(isWmGeometryRouteBEnabled({ ENABLE_WM_GEOMETRY_ROUTE_B: 'TRUE' })).toBe(false);
+  });
+  it('exact true enables (the re-enable bar path)', () => {
+    expect(isWmGeometryRouteBEnabled({ ENABLE_WM_GEOMETRY_ROUTE_B: 'true' })).toBe(true);
   });
 });
 

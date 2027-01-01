@@ -2521,9 +2521,10 @@ async function extractFromPDFInner(
       ): Promise<TakeoffFacts> => {
         // PR90 v2: endpoint-anchored shared-trench/branch model,
         // fact-verified >=3 calibration refs at spread <=7% (uncertain
-        // tier dropped), tee-aware duplicate guard. Gate in perf-wins
-        // (ENABLE_WM_GEOMETRY_ROUTE_B / DISABLE_WM_GEOMETRY_ROUTE_B);
-        // DISABLE_WM_GEOMETRY (inside wmGeometryNeeded) kills all of S12.
+        // tier dropped), tee-aware duplicate guard. SHELVED default-off
+        // behind ENABLE_WM_GEOMETRY_ROUTE_B=true (perf-wins) after the
+        // live verdict bar failed; DISABLE_WM_GEOMETRY (inside
+        // wmGeometryNeeded) kills all of S12.
         // Firing state is recorded for diagnostics on every outcome.
         if (!isWmGeometryRouteBEnabled()) {
           wmGeometryFiring = { fired: 0, detail: { route_b_shelved: 1 } };

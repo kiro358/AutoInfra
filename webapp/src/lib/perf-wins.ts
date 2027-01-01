@@ -11,16 +11,18 @@
  *    (BATCH_TILES code default is NOT changed: deploy pins it to 4, so a
  *    code change would be dead in prod and only drift eval from prod.)
  *
- * 2. S12 Route B gate. PR77 shelf (#105) put the v1 raster grounding
- *    pass behind ENABLE_WM_GEOMETRY_ROUTE_B=true (default off) after it
- *    failed its +-10% WM-length bar; PR84 restored that gate after a
- *    rebase clobbered it. PR90 v2 (endpoint-anchored shared-trench
- *    model, fact-verified >=3 calibration refs at spread <=7%,
- *    tee-aware duplicate guard) re-enables Route B by default so its
- *    verdict bar (>=3 Keele live runs per-diameter +-10%) can be proven
- *    live; kill = DISABLE_WM_GEOMETRY_ROUTE_B or
- *    ENABLE_WM_GEOMETRY_ROUTE_B=false. If the bar fails, the shelf
- *    condition (exact 'true' only) is restored in a follow-up, as #105.
+ * 2. S12 Route B shelf gate. PR77 shelf (#105) put the v1 raster
+ *    grounding pass behind ENABLE_WM_GEOMETRY_ROUTE_B=true (default
+ *    off) after it failed its +-10% WM-length bar; PR84 restored that
+ *    gate after a rebase clobbered it. PR90 v2 (endpoint-anchored
+ *    shared-trench model, fact-verified >=3 calibration refs at spread
+ *    <=7% — live spread 0.3-1.0% every run — tee-aware duplicate
+ *    guard) was live-tested enabled against its verdict bar and FAILED
+ *    it: post-iteration Keele runs 38/blank, 42/45, 40/36 (desired
+ *    43/36; bar 150:39-47 AND 50:33-40 every run), bends 2/4/4 vs
+ *    desired 7. Calibration is solved; route tracing variance is not.
+ *    Route B is therefore SHELVED default-off again (exact 'true'
+ *    only). v2 code, guards, diagnostics and tracer fix stay.
  *    DISABLE_WM_GEOMETRY still kills all of S12.
  *
  * 3. Blank-tile batch skip. Census (2026-12-31, Keele 60 + Uxbridge 48
@@ -53,16 +55,15 @@ export function resolveBatchConcurrency(
 }
 
 /**
- * S12 Route B (raster grounding pass) enable gate — PR90 v2: on by
- * default, kill switch DISABLE_WM_GEOMETRY_ROUTE_B (any truthy value)
- * or ENABLE_WM_GEOMETRY_ROUTE_B=false. See header note 2.
+ * S12 Route B (raster grounding pass) shelf gate — PR90 verdict bar
+ * failed live (see header note 2): only the exact string 'true'
+ * enables it. Re-enable bar: >=3 Keele live runs with 150mm 39-47m
+ * AND 50mm 33-40m and bends 5-9 on every run.
  */
 export function isWmGeometryRouteBEnabled(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
-  if ((env.ENABLE_WM_GEOMETRY_ROUTE_B ?? '').trim().toLowerCase() === 'false') return false;
-  const kill = (env.DISABLE_WM_GEOMETRY_ROUTE_B ?? '').trim().toLowerCase();
-  return kill === '' || kill === 'false' || kill === '0' || kill === 'no';
+  return env.ENABLE_WM_GEOMETRY_ROUTE_B === 'true';
 }
 
 /** Ink fraction (dark pixels / sampled pixels) under which a tile is

@@ -374,13 +374,16 @@ export function deriveWmLengthsDetailed(routes: WmRoute[], references: Reference
   for (let i = 0; i < unique.length; i++) {
     for (let j = i + 1; j < unique.length; j++) {
       const a = unique[i], b = unique[j];
-      // Withhold the smaller-DIAMETER route (audit); on equal lengths
-      // that is the tie-break, else the shorter route.
-      const smaller = Math.abs(a.rawM - b.rawM) < 0.01
-        ? (a.route.diameterMm <= b.route.diameterMm ? a : b)
-        : (a.rawM < b.rawM ? a : b);
+      // Withhold the smaller-DIAMETER route (audit) — never the larger
+      // main, even when its trace came back shorter (Keele run2: the
+      // 150mm trace was the shorter copy and got withheld, pricing only
+      // the 50mm service).
+      const smaller = a.route.diameterMm <= b.route.diameterMm ? a : b;
       const larger = smaller === a ? b : a;
-      const overlap = routeOverlapFraction(smaller.points, larger.points, tol);
+      const overlap = Math.max(
+        routeOverlapFraction(smaller.points, larger.points, tol),
+        routeOverlapFraction(larger.points, smaller.points, tol),
+      );
       if (overlap <= 0.8) continue;
       const teeA = teePosition(a.route);
       const teeB = teePosition(b.route);
@@ -654,8 +657,9 @@ export function buildWmGeometryPrompt(
     '',
     'TASK 2 — WATERMAIN ROUTES (endpoint-anchored): ' + diameterLine,
     'Trace each route COMPLETE as an ordered list of NODES from the street connection to the building entry. Node kinds: "connection" (street connection / property-line tie-in), "tapping-sleeve", "valve-chamber", "bfp" (backflow preventer), "tee" (where a smaller service branches off a larger main, e.g. 150x50 tee), "bend", "valve", "hydrant", "riser", "building-entry", "point" (plain tile-crossing point on a straight run). Every node: {"kind": ..., "label": short label if drawn, "tile": n, "x": 0..1, "y": 0..1}. Include a node at the start, at EVERY bend and fitting, at every tile crossing, and at the end. The first node must be the connection/tapping-sleeve/valve-chamber (or the tee, for a branch service that starts at a tee on the larger main); the last node must be the building-entry/riser (or hydrant for a hydrant lead). A route that stops mid-run will be discarded.',
-    'SHARED TRENCH: fire and domestic lines often run parallel in one trench, then the domestic service branches at a tee. If that is what is drawn, trace the shared segment in BOTH routes and put a "tee" node where they split; after the tee, follow each line separately to its own building entry — the branch lengths usually differ. Do NOT copy one diameter\'s route onto the other: if you can only see ONE line, return only that diameter\'s route. Identical routes with no tee node will be rejected as a tracing error.',
-    'Count bends per route, and count fittings you can actually see (bends by diameter, tees, valves, hydrants, risers, One Locks) as specials with names like "150mm bend", "50mm bend", "150x50 tee", "50mm valve", "hydrant", "150mm riser", "One Lock".',
+    'SHARED TRENCH: fire and domestic lines often run parallel in one trench, then the domestic service branches at a tee. If that is what is drawn, trace the shared segment in BOTH routes and put a "tee" node where they split; after the tee, follow each line separately to its own building entry — the branch lengths usually differ. A tee node is MANDATORY on both routes whenever they share any segment: shared routes returned without a tee node are rejected as a copy-paste tracing error and the smaller diameter is withheld. Do NOT copy one diameter\'s route onto the other: if you can only see ONE line, return only that diameter\'s route.',
+    'COMPLETE ROUTE: trace from the existing street watermain / property-line connection — including the street-side segment through the tapping sleeve, valve chamber and BFP — all the way to the building entry and, if the line continues inside, to the riser. Do not start at the tapping sleeve if drawn pipe exists before it, and do not stop at the building wall if the line continues. The route usually crosses several tiles and is much longer than the segment beside its label; follow the drawn line across tile boundaries and re-trace end to end if your nodes span only part of the sheet.',
+    'Count bends per route: every direction change on that diameter is a bend (a 90-degree turn built from two 45-degree fittings counts as 2). Count fittings you can actually see (bends by diameter, tees, valves, hydrants, risers, One Locks) as specials with names like "150mm bend", "50mm bend", "150x50 tee", "50mm valve", "hydrant", "150mm riser", "One Lock".',
     '',
     'RULES: Only proposed (not EX/existing, not BY CITY) pipework. Never invent a point you cannot see; omit a route or reference you cannot trace confidently. Coordinates must fall inside the tile named. Do not estimate route lengths in metres — geometry only.',
     '',

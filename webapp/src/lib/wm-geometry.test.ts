@@ -105,6 +105,14 @@ describe('S12 v2 tee-aware duplicate guard', () => {
     expect(out.withheldRoutes[0].diameterMm).toBe(50);
     expect(out.withheldRoutes[0].reason).toContain('copy-paste');
   });
+  it('withholds smaller diameter even when larger trace is shorter (Keele run2)', () => {
+    const out = deriveWmLengthsDetailed([
+      { diameterMm: 150, points: [{ x: 0, y: 0 }, { x: 340, y: 0 }] },
+      { diameterMm: 50, points: [{ x: 0, y: 0 }, { x: 360, y: 0 }] },
+    ], refs3);
+    expect(out.measurements.map((m) => m.diameterMm)).toEqual([150]);
+    expect(out.withheldRoutes[0].diameterMm).toBe(50);
+  });
   it('equal lengths WITH tee geometry price (shared-trench norm)', () => {
     const nodes = (endKind: 'building-entry') => [
       { kind: 'connection' as const, point: { x: 0, y: 0 } },

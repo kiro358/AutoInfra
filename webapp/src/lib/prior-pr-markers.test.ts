@@ -24,6 +24,7 @@ function read(rel: string): string {
 /** [file relative to src/, marker, owning PR / why it must survive] */
 const MARKERS: Array<[string, string, string]> = [
   ['lib/endpoint-capture.ts', 'DISABLE_ENDPOINT_CAPTURE', 'PR88 S14 endpoint capture kill switch'],
+  ['lib/spreadsheet.ts', 'incompleteSections', 'PR89 partial totals flag'],
   ['lib/reconcile.ts', 'city-scope-duplicate', 'PR74 city-duplicate kill (clobbered once)'],
   ['lib/extraction.ts', 'ENABLE_WM_GEOMETRY_ROUTE_B', 'PR77 S12 Route B shelf gate (clobbered once)'],
   ['lib/jobs.ts', 'DISABLE_JOB_STALE_REAPER', 'PR83 frozen-job reaper'],

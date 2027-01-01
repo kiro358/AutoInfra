@@ -47,6 +47,7 @@ export function parseSummaryTotals(
     return typeof n === 'number' && Number.isFinite(n) ? n : undefined;
   };
   const families = new Map<string, number>();
+  const incomplete = new Set<string>();
   let subtotal: number | undefined;
   let grandTotal: number | undefined;
   for (let row = 1; row <= 40; row++) {
@@ -55,6 +56,7 @@ export function parseSummaryTotals(
     if (fam) {
       const v = num(row, totalCol);
       if (v !== undefined) families.set(fam, (families.get(fam) ?? 0) + v);
+      else incomplete.add(fam); // PR89: error/missing section total
     } else if (label === 'TOTALS') {
       subtotal = num(row, totalCol);
       if (templateType === 'SHORT') grandTotal = subtotal;
@@ -66,8 +68,13 @@ export function parseSummaryTotals(
       }
     }
   }
-  if (grandTotal === undefined || families.size === 0) return undefined;
+  if (families.size === 0) return undefined;
   const sectionSum = [...families.values()].reduce((a, b) => a + b, 0);
+  // PR89: a section evaluating to #N/A (e.g. derived depth below the
+  // template HLOOKUP floor) poisoned SUMMARY M14, so grandTotal was
+  // undefined and the UI silently fell back to the extraction headline.
+  // Return the priced sections as a partial total, flagged incomplete.
+  if (grandTotal === undefined) grandTotal = sectionSum;
   const flags = chamberPriceFlags(descriptions);
   return {
     grandTotal,
@@ -75,6 +82,7 @@ export function parseSummaryTotals(
     markup: Math.max(0, grandTotal - sectionSum),
     blankPriceCount: flags.blank.length,
     proxyPricedCount: flags.proxyPriced.length,
+    ...(incomplete.size ? { incompleteSections: [...incomplete] } : {}),
   };
 }
 
@@ -181,6 +189,11 @@ export async function populateTemplate(
         extraction.templateType === 'LONG' ? 'LONG' : 'SHORT',
         extraction.manholes.map((m) => m.description)
       );
+      if (!report.totals) {
+        extraction.warnings.push('Pricing check: workbook SUMMARY totals could not be parsed — headline total is NOT the workbook total. Check SUMMARY OF ESTIMATE for error cells.');
+      } else if (report.totals.incompleteSections?.length) {
+        extraction.warnings.push(`Pricing check: ${report.totals.incompleteSections.join(', ')} section total evaluated to an error — headline total is PARTIAL (priced sections only). Check the SEWERS/MANHOLES/WATERMAIN sheets for #N/A rows.`);
+      }
     }
   }
 
@@ -817,7 +830,16 @@ function fillSewers(
     // PR72: column F is V/|| (open-cut/backfill factor, SME 1.1 native),
     // NOT pipe slope — writing slope here zeroed trench/labour formulas.
     forceSetCellValue(sheet, `F${row}`, sw.ocSc ?? 1.1);
-    forceSetCellValue(sheet, `G${row}`, sw.depth || undefined);
+    // PR89: template labour HLOOKUP table starts at depth 1.0m; a derived
+    // depth below that (PR85 endpoint-mean, e.g. 0.7/0.9 on Keele) returns
+    // #N/A and poisons the whole SUMMARY. Floor the written depth at the
+    // lookup minimum and say so — pricing at 1.0m beats an error total.
+    if (sw.depth != null && sw.depth > 0 && sw.depth < 1) {
+      extraction.warnings.push(`${sw.runLabel}: derived depth ${sw.depth}m is below the template pricing floor — priced at 1.0m depth. Confirm shallow-run pricing.`);
+      forceSetCellValue(sheet, `G${row}`, 1);
+    } else {
+      forceSetCellValue(sheet, `G${row}`, sw.depth || undefined);
+    }
     if (sw.addMaterials) setCellValue(sheet, `H${row}`, sw.addMaterials);
     if (sw.addLE) setCellValue(sheet, `I${row}`, sw.addLE);
   });

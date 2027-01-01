@@ -11,6 +11,7 @@ export interface TakeoffSummaryBarProps {
   markup?: number;
   blankPriceCount?: number;
   proxyPricedCount?: number;
+  incompleteSections?: string[];
   totalPipeLength: number;
   structureCount: number;
   valveCount: number;
@@ -22,6 +23,7 @@ export const TakeoffSummaryBar: React.FC<TakeoffSummaryBarProps> = ({
   markup,
   blankPriceCount,
   proxyPricedCount,
+  incompleteSections,
   totalPipeLength,
   structureCount,
   valveCount,
@@ -35,7 +37,8 @@ export const TakeoffSummaryBar: React.FC<TakeoffSummaryBarProps> = ({
         ? bridge.map((b) => `${b.label} ${formatCurrency(b.total)}`).join(' · ') +
           (markup && markup > 0.01 ? ` · MARKUP ${formatCurrency(markup)}` : '') +
           (blankPriceCount ? ` · ⚠ ${blankPriceCount} unpriced (supplier quote)` : '') +
-          (proxyPricedCount ? ` · ${proxyPricedCount} proxy-priced` : '')
+          (proxyPricedCount ? ` · ${proxyPricedCount} proxy-priced` : '') +
+          (incompleteSections?.length ? ` · ⚠ PARTIAL — ${incompleteSections.join(', ')} total errored` : '')
         : 'All trades combined',
       icon: <DollarIcon size={16} />,
     },

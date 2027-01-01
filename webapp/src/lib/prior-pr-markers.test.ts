@@ -25,7 +25,10 @@ function read(rel: string): string {
 const MARKERS: Array<[string, string, string]> = [
   ['lib/endpoint-capture.ts', 'DISABLE_ENDPOINT_CAPTURE', 'PR88 S14 endpoint capture kill switch'],
   ['lib/reconcile.ts', 'city-scope-duplicate', 'PR74 city-duplicate kill (clobbered once)'],
-  ['lib/extraction.ts', 'ENABLE_WM_GEOMETRY_ROUTE_B', 'PR77 S12 Route B shelf gate (clobbered once)'],
+  ['lib/extraction.ts', 'ENABLE_WM_GEOMETRY_ROUTE_B', 'PR77 S12 Route B gate (clobbered once)'],
+  ['lib/wm-geometry.ts', 'tee-aware duplicate guard', 'PR90 S12 v2 duplicate guard'],
+  ['lib/wm-geometry.ts', 'selectReferenceCandidates', 'PR90 fact-verified calibration refs'],
+  ['lib/costing-rules.ts', 'tracer = full WM length', 'PR90 tracer full-length basis'],
   ['lib/jobs.ts', 'DISABLE_JOB_STALE_REAPER', 'PR83 frozen-job reaper'],
   ['lib/jobs.ts', 'queuePosition', 'PR83 visible queue position'],
   ['lib/raster-routing.ts', 'DISABLE_RASTER_HYDROGEN', 'PR80 S13 raster routing kill switch'],

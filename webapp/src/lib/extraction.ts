@@ -24,7 +24,8 @@ import { setGlobalDispatcher, Agent, ProxyAgent } from 'undici';
 import crypto from 'crypto';
 import { AsyncLocalStorage } from 'async_hooks';
 import { getSinglePassPrompt, getPageLocatorPrompt, getImageOnlyRecheckPrompt, getTranscriptionPrompt, getWatermainExtractionPrompt } from './modular-prompts';
-import { renderTilesFlat, renderTilesFlatDetailed, renderPageThumbnails, measureDrawnContent, IMAGE_MIME, type DrawnContentStat } from './rasterize';
+import { renderTilesFlat, renderTilesFlatDetailed, renderPageThumbnails, renderPageGray, measureDrawnContent, IMAGE_MIME, type DrawnContentStat } from './rasterize';
+import { measureAnchoredRoute } from './wm-edge';
 import {
   resolveBatchConcurrency, isWmGeometryRouteBEnabled, isBlankTileSkipDisabled,
   planBlankBatchSkips, type CallTiming,
@@ -2526,7 +2527,13 @@ async function extractFromPDFInner(
         // live verdict bar failed; DISABLE_WM_GEOMETRY (inside
         // wmGeometryNeeded) kills all of S12.
         // Firing state is recorded for diagnostics on every outcome.
-        if (!isWmGeometryRouteBEnabled()) {
+        // PR91: deterministic edge following replaces model tracing.
+        // The vision pass supplies anchors only; lengths are measured
+        // on ink (wm-edge geodesic). Kill: DISABLE_WM_EDGE_FOLLOWING
+        // restores the PR90 shelf (ENABLE_WM_GEOMETRY_ROUTE_B=true
+        // re-enables model tracing explicitly).
+        const edgeMode = process.env.DISABLE_WM_EDGE_FOLLOWING !== 'true';
+        if (!edgeMode && !isWmGeometryRouteBEnabled()) {
           wmGeometryFiring = { fired: 0, detail: { route_b_shelved: 1 } };
           return factsIn;
         }
@@ -2615,7 +2622,37 @@ async function extractFromPDFInner(
               return factsIn;
             }
           }
-          const { references, routes, rejectedReferences } = parseWmGeometryResponse(tryParseJSONWithRepair(text), plan, candidates);
+          const parsed = parseWmGeometryResponse(tryParseJSONWithRepair(text), plan, candidates);
+          let references = parsed.references;
+          let routes = parsed.routes;
+          const rejectedReferences = parsed.rejectedReferences;
+          let edgeDetail: Record<string, number> = {};
+          if (edgeMode) {
+            const gray = await renderPageGray(pdfBuffer, page, dpi);
+            if (!gray) {
+              wmGeometryFiring = { fired: 0, pages: [page], detail: { edge_render_failed: 1 } };
+              return factsIn;
+            }
+            const sc = gray.scale;
+            const measure = (pts: { x: number; y: number }[]) =>
+              measureAnchoredRoute(gray, pts.map((pt) => ({ x: pt.x * sc, y: pt.y * sc })));
+            let edgeRefs = 0, edgeRoutes = 0, edgeDropped = 0;
+            references = references.flatMap((r) => {
+              const m = measure(r.points);
+              if (!m) { edgeDropped++; return []; }
+              edgeRefs++;
+              return [{ ...r, points: m.points }];
+            });
+            routes = routes.flatMap((r) => {
+              const anchors = r.nodes && r.nodes.length >= 2 ? r.nodes.map((n) => n.point) : r.points;
+              const m = measure(anchors);
+              if (!m) { edgeDropped++; return []; }
+              edgeRoutes++;
+              return [{ ...r, points: m.points, bends: m.bends }];
+            });
+            edgeDetail = { edge_following: 1, edge_refs: edgeRefs, edge_routes: edgeRoutes, edge_dropped: edgeDropped };
+            console.log(`      [extraction.ts] S12 edge following p${page}: refs=${edgeRefs} routes=${edgeRoutes} dropped=${edgeDropped} gray=${gray.width}x${gray.height} scale=${sc.toFixed(3)}`);
+          }
           const { measurements, withheldRoutes } = deriveWmLengthsDetailed(routes, references);
           const outcome = applyWmGeometry(factsIn, measurements, 'B-tile-grounding');
           const report = calibrationReport(references);
@@ -2631,6 +2668,7 @@ async function extractFromPDFInner(
               routes: routes.length,
               measurements: measurements.length,
               routes_withheld: withheldRoutes.length,
+              ...edgeDetail,
               ...outcome.detail,
             },
           };

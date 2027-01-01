@@ -256,7 +256,9 @@ export const SPECIALIST_REGISTRY: SpecialistEntry[] = [
       'positioned-text anchors on text/vector sheets. Route B (PR90 v2): one dedicated per-tile ' +
       'endpoint-anchored grounding pass over the servicing page tiles on raster sheets ' +
       '(connection -> tee -> building entry nodes; shared-trench/branch model; whole-sheet ' +
-      'grounding proven bad, pr76). SHELVED default-off behind ' +
+      'grounding proven bad, pr76). PR91: model supplies anchors only, length measured by ' +
+      'deterministic geodesic edge following on ink (wm-edge.ts; kill DISABLE_WM_EDGE_FOLLOWING). ' +
+      'Model tracing SHELVED default-off behind ' +
       'ENABLE_WM_GEOMETRY_ROUTE_B=true: PR90 live verdict bar failed (Keele 38/blank, 42/45, ' +
       '40/36 vs desired 43/36; calibration spread 0.3-1.0% solved, tracing variance not). ' +
       'Calibration: >=3 fact-verified length-labelled reference runs (>=10m each, selected from ' +

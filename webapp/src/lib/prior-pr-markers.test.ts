@@ -39,6 +39,8 @@ const MARKERS: Array<[string, string, string]> = [
   ['lib/specialists.ts', 'DISABLE_WM_GEOMETRY', 'S12 kill switch in registry'],
   ['lib/specialists.ts', 'DISABLE_DENSE_RASTER_TILING', 'PR66 tiling kill switch in registry'],
   ['lib/specialists.ts', 'DISABLE_CHAMBER_OGS', 'S11 chamber kill switch in registry'],
+  ['lib/wm-edge.ts', 'DISABLE_WM_EDGE_FOLLOWING', 'PR91 deterministic edge following'],
+  ['lib/extraction.ts', 'measureAnchoredRoute', 'PR91 edge measurement wiring'],
 ];
 
 describe('prior-PR markers survive rebases', () => {

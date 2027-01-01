@@ -308,3 +308,48 @@ export async function renderTilesFlatDetailed(
   }
   return { tiles, inkFractions };
 }
+
+/** PR91: full-page grayscale render for deterministic edge following.
+ *  Downscaled so long edge <= maxLongEdge (anchor coords scale by
+ *  `scale`); calibration cancels the scale. Returns null on failure. */
+export async function renderPageGray(
+  pdfBuffer: Buffer,
+  pageNum: number,
+  dpi: number,
+  maxLongEdge = 3300,
+): Promise<{ width: number; height: number; data: Uint8Array; scale: number } | null> {
+  try {
+    const lib = await getPdfjs();
+    const canvasFactory = new NodeCanvasFactory();
+    const data = new Uint8Array(pdfBuffer);
+    const doc = await lib.getDocument({ data, isEvalSupported: false, useSystemFonts: true, canvasFactory }).promise;
+    try {
+      if (pageNum < 1 || pageNum > doc.numPages) return null;
+      const page = await doc.getPage(pageNum);
+      try {
+        const base = page.getViewport({ scale: dpi / 72 });
+        const scale = Math.min(1, maxLongEdge / Math.max(base.width, base.height));
+        const viewport = page.getViewport({ scale: (dpi / 72) * scale });
+        const W = Math.ceil(viewport.width);
+        const H = Math.ceil(viewport.height);
+        const canvas = createCanvas(W, H);
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, W, H);
+        await page.render({ canvasContext: ctx as unknown as object, viewport, canvasFactory }).promise;
+        const rgba = ctx.getImageData(0, 0, W, H).data;
+        const gray = new Uint8Array(W * H);
+        for (let i = 0, j = 0; i < gray.length; i++, j += 4) {
+          gray[i] = Math.min(rgba[j], rgba[j + 1], rgba[j + 2]);
+        }
+        return { width: W, height: H, data: gray, scale };
+      } finally {
+        page.cleanup?.();
+      }
+    } finally {
+      await doc.destroy?.();
+    }
+  } catch {
+    return null;
+  }
+}

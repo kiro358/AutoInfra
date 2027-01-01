@@ -2649,13 +2649,16 @@ async function extractFromPDFInner(
             routes = routes.flatMap((r) => {
               const anchors = r.nodes && r.nodes.length >= 2 ? r.nodes.map((n) => n.point) : r.points;
               // PR92: extend terminal anchors along ink to true
-              // termini, except a branch service starting at its tee
-              // (extending west would re-enter the shared main).
+              // termini. PR93: a branch service starting at its tee
+              // extends junction-only — snap a misplaced tee anchor
+              // (Keele 50mm 31/32m vs 36 desired, tee placed east of
+              // true tee) to the true ink junction; already-at-junction
+              // does not extend into the shared main.
               const startKind = r.nodes?.[0]?.kind;
               const m = measureAnchoredRoute(
                 gray,
                 anchors.map((pt) => ({ x: pt.x * sc, y: pt.y * sc })),
-                { extendStart: startKind !== 'tee' },
+                { extendStartMode: startKind === 'tee' ? 'junction' : 'terminus' },
               );
               if (!m) { edgeDropped++; return []; }
               edgeRoutes++;
@@ -2667,9 +2670,12 @@ async function extractFromPDFInner(
                 bends: m.bends,
                 // Node points in the same gray-px units as route
                 // points (tee projection / shared decomposition).
-                nodes: r.nodes?.map((n) => ({
+                nodes: r.nodes?.map((n, ni) => ({
                   ...n,
-                  point: { x: n.point.x * sc, y: n.point.y * sc },
+                  // PR93: tee-start node follows the junction snap.
+                  point: ni === 0 && n.kind === 'tee' && m.extensionPx.start > 0 && m.points[0]
+                    ? m.points[0]
+                    : { x: n.point.x * sc, y: n.point.y * sc },
                 })),
                 edgeExtensionPx: m.extensionPx,
               }];

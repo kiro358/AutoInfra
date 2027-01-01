@@ -43,6 +43,8 @@ const MARKERS: Array<[string, string, string]> = [
   ['lib/extraction.ts', 'measureAnchoredRoute', 'PR91 edge measurement wiring'],
   ['lib/wm-edge.ts', 'extendAnchorAlongInk', 'PR92 terminal anchor extension (edge ON, do not shelf)'],
   ['lib/wm-geometry.ts', 'branchTruncatedM', 'PR92 branch-service tee truncation'],
+  ['lib/wm-edge.ts', 'junctionOnly', 'PR93 tee junction snap'],
+  ['lib/wm-edge.ts', 'anchor pruning (overshoot guard)', 'PR93 interior anchor pruning'],
 ];
 
 describe('prior-PR markers survive rebases', () => {

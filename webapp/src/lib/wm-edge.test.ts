@@ -96,3 +96,56 @@ describe('PR92 terminal anchor extension', () => {
     expect(noExt!.lengthPx).toBeLessThan(m!.lengthPx);
   });
 });
+
+describe('PR93 tee junction snap + anchor pruning', () => {
+  // Main horizontal y=50 x=10..300; branch vertical x=100 y=50..160.
+  const teeImg = () => img(340, 200, (x, y) =>
+    (y >= 49 && y <= 51 && x >= 10 && x <= 300) ||
+    (x >= 99 && x <= 101 && y >= 50 && y <= 160));
+  it('snaps a misplaced tee anchor (east on main) west to true junction', () => {
+    // Branch parallels main eastward from true tee x=100; model tee
+    // anchor misplaced east at x=170, interior anchors further east.
+    const m = measureAnchoredRoute(teeImg(),
+      [{ x: 170, y: 50 }, { x: 260, y: 50 }, { x: 300, y: 50 }],
+      { extendStartMode: 'junction', extendEnd: false });
+    expect(m).not.toBeNull();
+    expect(m!.extensionPx.start).toBeGreaterThan(40);
+    expect(m!.points[0].x).toBeLessThan(115);
+  });
+  it('does not extend a tee already at the junction into the main', () => {
+    const m = measureAnchoredRoute(teeImg(),
+      [{ x: 100, y: 50 }, { x: 100, y: 160 }],
+      { extendStartMode: 'junction', extendEnd: false });
+    expect(m).not.toBeNull();
+    expect(m!.extensionPx.start).toBe(0);
+    expect(m!.lengthPx).toBeLessThan(130);
+  });
+  it('junction-only never accepts a dash terminus', () => {
+    const g = img(340, 120, (x, y) => y >= 49 && y <= 51 && x >= 60 && x <= 300);
+    expect(extendAnchorAlongInk(g, { x: 170, y: 50 }, { x: 300, y: 50 }, 200,
+      { junctionOnly: true })).toBeNull();
+  });
+  it('prunes a misplaced interior anchor forcing a detour', () => {
+    // Straight pipe y=50; decoy spur up at x=150 (other linework).
+    const g = img(340, 160, (x, y) =>
+      (y >= 49 && y <= 51 && x >= 10 && x <= 300) ||
+      (x >= 149 && x <= 151 && y >= 10 && y <= 50));
+    const m = measureAnchoredRoute(g,
+      [{ x: 10, y: 50 }, { x: 150, y: 12 }, { x: 300, y: 50 }],
+      { extendTermini: false });
+    expect(m).not.toBeNull();
+    // Without pruning ~290+76=366; pruned straight ~290.
+    expect(m!.lengthPx).toBeLessThan(320);
+    expect(m!.segments).toBe(1);
+  });
+  it('keeps a real bend anchor (removal leaves ink / no saving)', () => {
+    const g = img(340, 200, (x, y) =>
+      (y >= 49 && y <= 51 && x >= 10 && x <= 200) ||
+      (x >= 199 && x <= 201 && y >= 50 && y <= 160));
+    const m = measureAnchoredRoute(g,
+      [{ x: 10, y: 50 }, { x: 200, y: 50 }, { x: 200, y: 160 }],
+      { extendTermini: false });
+    expect(m).not.toBeNull();
+    expect(m!.lengthPx).toBeGreaterThan(280);
+  });
+});

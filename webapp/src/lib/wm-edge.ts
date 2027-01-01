@@ -483,6 +483,7 @@ export function extendAnchorAlongInk(
   anchor: GeoPoint,
   interior: GeoPoint,
   maxExtendPx = 160,
+  opts: { junctionOnly?: boolean } = {},
 ): { point: GeoPoint; extensionPx: number; reason: 'terminus' | 'junction' } | null {
   const dx = anchor.x - interior.x, dy = anchor.y - interior.y;
   const dl = Math.hypot(dx, dy);
@@ -501,6 +502,25 @@ export function extendAnchorAlongInk(
   const skeleton = thinZhangSuen(binarize(crop), w, h);
   const startLocal = snapToSkeleton(skeleton, w, h, { x: anchor.x - x0, y: anchor.y - y0 }, 35);
   if (!startLocal) return null;
+  // PR93 junctionOnly (tee snap): if the anchor already sits at a
+  // degree>=3 skeleton junction it IS the tee — extending would walk
+  // into the shared main. Only a misplaced tee (plain line ink)
+  // extends, and only a junction accepts (never a dash terminus).
+  if (opts.junctionOnly) {
+    let deg = 0;
+    for (let oy = -6; oy <= 6; oy++) for (let ox = -6; ox <= 6; ox++) {
+      const nx = startLocal.x + ox, ny = startLocal.y + oy;
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h || !skeleton[ny * w + nx]) continue;
+      let n = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const px = nx + dx, py = ny + dy;
+        if (px >= 0 && py >= 0 && px < w && py < h && skeleton[py * w + px]) n++;
+      }
+      if (n >= 3) deg = Math.max(deg, n);
+    }
+    if (deg >= 3) return null;
+  }
   let cur = startLocal;
   const visited = new Set<number>([cur.y * w + cur.x]);
   let travelled = 0;
@@ -528,7 +548,7 @@ export function extendAnchorAlongInk(
     // T-junction terminus: side ink exists but nothing continues
     // straight — the pipe meets a main/wall here. Only after real
     // travel, so a crossing at the anchor itself does not stop us.
-    if (travelled >= 40 && all.length === 3) {
+    if (travelled >= (opts.junctionOnly ? 15 : 40) && all.length === 3) {
       return {
         point: { x: cur.x + x0, y: cur.y + y0 },
         extensionPx: travelled,
@@ -550,8 +570,9 @@ export function extendAnchorAlongInk(
         if (d < gapD) { gapD = d; gap = { x: nx, y: ny }; }
       }
       if (!gap) {
-        // Ink truly ends.
-        if (travelled >= 25) {
+        // Ink truly ends. PR93: junctionOnly (tee snap) never accepts
+        // a terminus — a dash end is not a tee.
+        if (!opts.junctionOnly && travelled >= 25) {
           return {
             point: { x: cur.x + x0, y: cur.y + y0 },
             extensionPx: travelled,
@@ -598,7 +619,7 @@ export function extendAnchorAlongInk(
 export function measureAnchoredRoute(
   img: GrayImage,
   anchorsIn: GeoPoint[],
-  opts: { penalty?: number; maxOffInkFraction?: number; extendTermini?: boolean; extendStart?: boolean; extendEnd?: boolean; simplifyEpsilon?: number } = {},
+  opts: { penalty?: number; maxOffInkFraction?: number; extendTermini?: boolean; extendStart?: boolean; extendEnd?: boolean; simplifyEpsilon?: number; extendStartMode?: 'terminus' | 'junction' } = {},
 ): AnchoredMeasurement | null {
   if (anchorsIn.length < 2) return null;
   const anchors = anchorsIn.map((p) => snapToInk(img, p));
@@ -610,7 +631,12 @@ export function measureAnchoredRoute(
       return seq.find((p) => Math.hypot(p.x - term.x, p.y - term.y) >= 50) ?? seq[0];
     };
     if (opts.extendStart !== false) {
-      const extStart = extendAnchorAlongInk(img, anchors[0], interiorFor(true));
+      // PR93: branch service starting at its tee extends junction-only
+      // (snap misplaced tee to true ink junction, cap 200px); a tee
+      // already at a junction does not extend into the shared main.
+      const junction = opts.extendStartMode === 'junction';
+      const extStart = extendAnchorAlongInk(img, anchors[0], interiorFor(true),
+        junction ? 200 : 160, { junctionOnly: junction });
       if (extStart) { anchors[0] = extStart.point; extensionPx.start = extStart.extensionPx; }
     }
     if (opts.extendEnd !== false) {
@@ -618,27 +644,56 @@ export function measureAnchoredRoute(
       if (extEnd) { anchors[anchors.length - 1] = extEnd.point; extensionPx.end = extEnd.extensionPx; }
     }
   }
-  const points: GeoPoint[] = [];
-  let fitted = 0;
-  let maxOff = 0;
-  for (let i = 1; i < anchors.length; i++) {
-    const seg = followGeodesic(img, anchors[i - 1], anchors[i], opts);
-    if (!seg) return null;
-    maxOff = Math.max(maxOff, seg.offInkFraction);
-    const segFit = simplifyPolyline(seg.points, opts.simplifyEpsilon ?? 10);
-    for (let j = 1; j < segFit.length; j++)
-      fitted += Math.hypot(segFit[j].x - segFit[j - 1].x, segFit[j].y - segFit[j - 1].y);
-    for (const p of segFit) {
-      const last = points[points.length - 1];
-      if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 1) points.push(p);
+  const measureCore = (pts: GeoPoint[]): AnchoredMeasurement | null => {
+    const points: GeoPoint[] = [];
+    let fitted = 0;
+    let maxOff = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const seg = followGeodesic(img, pts[i - 1], pts[i], opts);
+      if (!seg) return null;
+      maxOff = Math.max(maxOff, seg.offInkFraction);
+      const segFit = simplifyPolyline(seg.points, opts.simplifyEpsilon ?? 10);
+      for (let j = 1; j < segFit.length; j++)
+        fitted += Math.hypot(segFit[j].x - segFit[j - 1].x, segFit[j].y - segFit[j - 1].y);
+      for (const p of segFit) {
+        const last = points[points.length - 1];
+        if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 1) points.push(p);
+      }
     }
-  }
-  return {
-    points,
-    lengthPx: fitted,
-    bends: countBends(simplifyPolyline(points, 20)),
-    maxOffInkFraction: maxOff,
-    segments: anchors.length - 1,
-    extensionPx,
+    return {
+      points,
+      lengthPx: fitted,
+      bends: countBends(simplifyPolyline(points, 20)),
+      maxOffInkFraction: maxOff,
+      segments: pts.length - 1,
+      extensionPx,
+    };
   };
+  let current = anchors;
+  let best = measureCore(current);
+  if (!best) return null;
+  // PR93 anchor pruning (overshoot guard): a misplaced interior anchor
+  // forces an out-and-back detour (Keele run2 150mm 52m vs run1 44m,
+  // same extension/calibration). Drop an interior anchor only when
+  // the neighbour-to-neighbour geodesic still follows ink AND fitted
+  // length falls >8% and >30px — a real bend anchor cannot be removed
+  // without either leaving ink or barely changing length.
+  for (let iter = 0; iter < 3 && current.length > 2; iter++) {
+    let dropIdx = -1;
+    let dropMeas: AnchoredMeasurement | null = null;
+    for (let i = 1; i < current.length - 1; i++) {
+      const trial = current.filter((_, j) => j !== i);
+      const m = measureCore(trial);
+      if (!m) continue;
+      const saving = best.lengthPx - m.lengthPx;
+      if (saving > Math.max(30, best.lengthPx * 0.08) &&
+          (!dropMeas || m.lengthPx < dropMeas.lengthPx)) {
+        dropIdx = i; dropMeas = m;
+      }
+    }
+    if (dropIdx < 0 || !dropMeas) break;
+    current = current.filter((_, j) => j !== dropIdx);
+    best = dropMeas;
+  }
+  return best;
 }

@@ -56,7 +56,8 @@ export type SpecialistId =
   | 'dense-raster-tiling'
   | 'S11-chamber-ogs'
   | 'S12-wm-geometry'
-  | 'S13-raster-hydrogen';
+  | 'S13-raster-hydrogen'
+  | 'S14-endpoint-capture';
 
 export interface SpecialistEntry {
   id: SpecialistId;
@@ -274,6 +275,19 @@ export const SPECIALIST_REGISTRY: SpecialistEntry[] = [
       'Transcription/single/watermain roles run gemini-4-hydrogen @ us for the job; env model ' +
       'overrides win; job-start probe + NOT_FOUND fallback to lite, loud-logged.',
     killSwitchEnv: 'DISABLE_RASTER_HYDROGEN',
+    killSwitchKind: 'disable-when-set',
+  },
+  {
+    id: 'S14-endpoint-capture',
+    name: 'Sewer run endpoint capture (vision)',
+    families: ['endpoint-capture'],
+    origin: 'PR 88 — PR85 depth/traversal dormant: 0/444 cached runs endpoint-named',
+    detector:
+      '>=2 dimension-only sewer runs and >=2 captured structures after hybrid assembly. ' +
+      'ONE vision pass over servicing-page tiles reads run endpoints; a run relabels only on a ' +
+      'unique length+diameter(+system) match with both endpoints resolving to captured ' +
+      'structures/termini. Ambiguous stays dimension-only, flagged; stated labels never overwritten.',
+    killSwitchEnv: 'DISABLE_ENDPOINT_CAPTURE',
     killSwitchKind: 'disable-when-set',
   },
 ];

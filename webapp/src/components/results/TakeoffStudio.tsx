@@ -178,6 +178,7 @@ export const TakeoffStudio: React.FC<TakeoffStudioProps> = ({ result, onReset })
         markup={result.totals?.markup}
         blankPriceCount={result.totals?.blankPriceCount}
         proxyPricedCount={result.totals?.proxyPricedCount}
+        incompleteSections={result.totals?.incompleteSections}
         totalPipeLength={grandTotalPipeLength}
         structureCount={headline.structureCount}
         valveCount={headline.appurtenanceCount}

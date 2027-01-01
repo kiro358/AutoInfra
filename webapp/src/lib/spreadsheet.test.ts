@@ -599,6 +599,40 @@ describe('PR82 parseSummaryTotals LONG', () => {
   });
 });
 
+describe('PR89 totals parse robustness (SHORT #N/A section)', () => {
+  it('SHORT: errored SEWER section returns partial total flagged incomplete', async () => {
+    const wb = await loadTemplate('SHORT');
+    const ws = wb.getWorksheet('SUMMARY OF ESTIMATE')!;
+    const set = (ref: string, n: number) => { ws.getCell(ref).value = { formula: '1', result: n } as never; };
+    // Keele PR88 shape: SEWER M11 #N/A, MANHOLES/WATERMAIN priced, TOTALS M14 #N/A.
+    ws.getCell('M11').value = { formula: '1', result: '#N/A' } as never;
+    set('M12', 95178.48); set('M13', 7397.5);
+    ws.getCell('M14').value = { formula: '1', result: '#N/A' } as never;
+    const totals = parseSummaryTotals(ws, 'SHORT', []);
+    expect(totals).toBeDefined();
+    expect(totals?.grandTotal).toBeCloseTo(95178.48 + 7397.5, 2);
+    expect(totals?.incompleteSections).toEqual(['SEWER']);
+    expect(totals?.sections.map((x) => x.label)).toEqual(['MANHOLES', 'WATERMAIN']);
+  });
+
+  it('derived depth below 1.0m floors at pricing floor, no SUMMARY #N/A', async () => {
+    const ex = priceTakeoff(facts({
+      structures: [st('MH 1'), st('MH 2')],
+      sewers: [{ runLabel: 'CBMH#1-MH#2', length: 4, pipeDiameter: 300, typeClass: 2.35, ocSc: 1.1, depth: 0.7 } as never],
+    }));
+    const report: PopulateReport = { summaryCells: {}, summaryErrors: [] };
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load((await populateTemplate(ex, PARAMS, report)) as unknown as ArrayBuffer);
+    const ws = wb.getWorksheet('SEWERS (1)')!;
+    const depths: number[] = [];
+    ws.eachRow((row) => { const v = row.getCell(7).value; if (typeof v === 'number') depths.push(v); });
+    expect(depths).not.toContain(0.7);
+    expect(report.totals).toBeDefined();
+    expect(report.totals?.incompleteSections).toBeUndefined();
+    expect(report.summaryErrors ?? []).toEqual([]);
+  });
+});
+
 describe('PR85 grouping (desired-sheet census)', () => {
   it('MANHOLES: storm (no header) / blank / extras-chambers / blank / SANITARY / san / UNSPECIFIED last', async () => {
     const { wb } = await build(facts({

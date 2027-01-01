@@ -408,11 +408,15 @@ export function followGeodesic(
   };
   let visited = 0;
   const SQRT2 = Math.SQRT2;
+  // PR93 perf guard: off-ink merged-segment trials otherwise explore
+  // the whole crop (live Keele hang >20min). Fail closed past cap.
+  const maxVisited = 500_000;
   while (heapF.length > 0) {
     const idx = pop();
     if (closed[idx]) continue;
     closed[idx] = 1;
     visited++;
+    if (visited > maxVisited) return null;
     if (idx === goalIdx) break;
     const x = idx % width, y = (idx / width) | 0;
     for (let dy = -1; dy <= 1; dy++) {
@@ -712,11 +716,14 @@ export function measureAnchoredRoute(
     let dropSaving = 0;
     for (let i = 1; i < current.length - 1; i++) {
       const a = current[i - 1], b = current[i], c = current[i + 1];
-      const merged = segFitted(a, c);
-      if (merged === null) continue;
       const left = segFitted(a, b);
       const right = segFitted(b, c);
       if (left === null || right === null) continue;
+      // Detour suspect only: fitted via-anchor vs direct chord.
+      const direct = Math.hypot(c.x - a.x, c.y - a.y);
+      if (left + right < direct * 1.12 + 30) continue;
+      const merged = segFitted(a, c);
+      if (merged === null) continue;
       const saving = left + right - merged;
       if (saving > Math.max(30, best.lengthPx * 0.08) && saving > dropSaving) {
         dropIdx = i; dropSaving = saving;

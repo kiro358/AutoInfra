@@ -1316,6 +1316,28 @@ function fillWatermain(
     setCellValue(sheet, 'U4', params.watermain.fedTax);
   });
 
+  // PR98 TESTING gate: the template pre-fills TESTING qty 1 x $6,500
+  // on every job. Corpus: WM length >0 => TESTING charged 85/85;
+  // no WM => 88/98 none. Zero it when no watermain run was captured
+  // (loudly — a capture-empty job may still have WM in scope).
+  if (extraction.watermain.length === 0) {
+    let zeroed = false;
+    workbook.eachSheet((ws) => {
+      if (!ws.name.startsWith('WATERMAIN')) return;
+      ws.eachRow({ includeEmpty: false }, (row) => {
+        if (String(row.getCell(2).value ?? '').trim().toUpperCase() === 'TESTING') {
+          if (row.getCell(3).value !== 0) zeroed = true;
+          forceSetCellValue(ws, `C${row.number}`, 0);
+        }
+      });
+    });
+    if (zeroed) {
+      extraction.warnings.push(
+        'No watermain captured — TESTING zeroed (template pre-fill $6,500 removed; testing is charged only when watermain is in scope). Confirm scope.'
+      );
+    }
+  }
+
   // Runs: SHORT 13..18, LONG 14..19 (per TEMPLATE_LAYOUT).
   warnOverflow(extraction, 'watermain runs', extraction.watermain.length, blockCapacity(layout.watermainRuns));
   if (extraction.watermain.length > blockCapacity(layout.watermainRuns)) {
@@ -1450,13 +1472,14 @@ function fillWatermain(
       if (!(special.quantity > 0)) {
         adjustments.blankPrice.push({ section: 'WATERMAIN', label: special.specialName, reason: 'no quantity read — special not priced' });
       } else if (!special.costEach && !/^TRACER$/i.test(special.specialName)) {
-        // PR96 (audit classes 8/12): a captured fitting with no unit
-        // cost writes at anode+thrust only (~$225) — that is a partial
-        // price, not a priced row, and it was silent because anodeCost
-        // is non-zero. Flag it blank-price/PARTIAL by name; the unit
-        // price itself is SME-gated (tapping sleeves especially).
-        // TRACER is exempt: the template's own row prices it.
-        adjustments.blankPrice.push({ section: 'WATERMAIN', label: special.specialName, reason: 'no unit cost read — fitting captured but priced at anode/thrust only; price by hand' });
+        // PR96 (audit classes 8/12) + PR98 silent-underprice flag: a
+        // captured fitting with no unit cost writes at anode+thrust
+        // only (~$225; +$3,000 labour for T.S./chamber-class) — a
+        // partial price, silent because anodeCost is non-zero. Flag
+        // blank-price/PARTIAL by name; unit price is SME-gated
+        // (tapping sleeves especially). TRACER exempt: template row
+        // prices it.
+        adjustments.blankPrice.push({ section: 'WATERMAIN', label: special.specialName, reason: 'no fitting unit cost read — priced at anode+thrust only ($225/each' + (special.laborEach ? ` + $${special.laborEach} labour` : '') + '), fitting unit price blank; price by hand' });
       }
       setCellValue(spSheet, `B${row}`, special.specialName);
       setCellValue(spSheet, `C${row}`, special.quantity || undefined);

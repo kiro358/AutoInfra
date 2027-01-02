@@ -138,9 +138,11 @@ describe('populateTemplate — sewer fees (SHORT)', () => {
     expect(val(wb, 'SEWERS (1)', 'H54')).toBe(5000);
   });
 
-  it('zeroes the template fee rows when costing charges no fees (no sewers)', async () => {
+  it('PR98 fee floor: LAYOUT/AS BUILT $5,000 even with no sewers (VIDEO $0)', async () => {
     const { wb } = await build(facts({ structures: [st('MH1')] }));
-    for (const r of [52, 53, 54]) expect(val(wb, 'SEWERS (1)', `H${r}`)).toBe(0);
+    expect(val(wb, 'SEWERS (1)', 'H52')).toBe(0);
+    expect(val(wb, 'SEWERS (1)', 'H53')).toBe(5000);
+    expect(val(wb, 'SEWERS (1)', 'H54')).toBe(5000);
   });
 });
 
@@ -236,7 +238,7 @@ describe('populateTemplate — watermain', () => {
     expect(val(wb, sheet, 'P27')).toBe(4); // 200mm row, priced at the template's 200mm $/valve
     expect(val(wb, sheet, 'P26')).toBe(2); // 150mm row
     expect(val(wb, sheet, 'P24')).toBeNull(); // 50mm row untouched
-    expect(val(wb, sheet, 'T27')).toBe(150);
+    expect(val(wb, sheet, 'T27')).toBeNull(); // PR98 valve labour blank (template $LAB/V)
     expect(ex.warnings.some((w) => /Valve "400mm".*NOT written/.test(w))).toBe(true);
   });
 
@@ -830,5 +832,60 @@ describe('PR96 blank-cost specials flag', () => {
     expect(report.totals?.blankPriceCount).toBeGreaterThanOrEqual(1);
     expect(report.totals?.incompleteSections).toContain('WATERMAIN');
     expect(ex.warnings.some((w) => w.includes('300*150 T.S.,T.V.,B.') && w.includes('price by hand'))).toBe(true);
+  });
+});
+
+describe('PR98 fees/constants exact-formula batch', () => {
+  const wm = (d: number) => ({ sizeAndType: `${d}mm PVC`, length: 50, pipeDiameter: d, ocSc: 1.1, avgCover: 1.7 });
+  it('TESTING zeroed when no watermain captured, kept when WM present (SHORT)', async () => {
+    const none = await build(facts({ sewers: [run(1)] }));
+    expect(val(none.wb, 'WATERMAIN (1)', 'B60')).toBe('TESTING');
+    expect(val(none.wb, 'WATERMAIN (1)', 'C60')).toBe(0);
+    expect(none.ex.warnings.some((w) => /TESTING zeroed/.test(w))).toBe(true);
+    const some = await build(facts({ watermain: [wm(150)] }));
+    expect(val(some.wb, 'WATERMAIN (1)', 'C60')).toBe(1);
+    expect(some.ex.warnings.some((w) => /TESTING zeroed/.test(w))).toBe(false);
+  });
+  it('TESTING zeroed on LONG too (WATERMAIN (1) B61, (2) already 0)', async () => {
+    const { ex, wb } = await build(facts({ sewers: Array.from({ length: 45 }, (_, i) => run(i + 1)) }));
+    expect(ex.templateType).toBe('LONG');
+    expect(val(wb, 'WATERMAIN (1)', 'C61')).toBe(0);
+    expect(val(wb, 'WATERMAIN (2)', 'C61')).toBe(0);
+  });
+  it('specials $225 silent-underprice flagged PARTIAL (blank unit cost)', async () => {
+    const ex = priceTakeoff(facts({
+      watermain: [wm(150)],
+      watermainSpecials: [{ specialName: '150*90 BEND', quantity: 2 }, { specialName: '300*150 T.S.,T.V.,B.', quantity: 1 }],
+    }));
+    const report: PopulateReport = { summaryCells: {}, summaryErrors: [] };
+    await populateTemplate(ex, PARAMS, report);
+    // both specials blank unit cost -> flagged; T.S. labour $3,000 written in G
+    expect(report.totals?.incompleteSections).toContain('WATERMAIN');
+    expect(report.totals?.blankPriceCount).toBeGreaterThanOrEqual(2);
+    expect(ex.warnings.some((w) => /PARTIAL/.test(w))).toBe(true);
+  });
+  it('manhole Add$L&E (col I) prices exactly ONCE via R ($L&E = labour + I)', async () => {
+    // Audit claimed col I dead (U=Q+R+S, T55=R48+M57) — but R's own
+    // formula ends +I11, so U and T55 already include it once.
+    // Adding I to U/T55 would double-count. Prove with money:
+    // same structure with addLE 3000 vs 0 differs by exactly $3,300 sale.
+    const mk = async (addLE: number) => {
+      const ex = priceTakeoff(facts({ structures: [st('MH 1')] }));
+      ex.manholes[0].addLE = addLE;
+      const report: PopulateReport = { summaryCells: {}, summaryErrors: [] };
+      await populateTemplate(ex, PARAMS, report);
+      return report.totals?.grandTotal ?? 0;
+    };
+    const diff = (await mk(3000)) - (await mk(0));
+    expect(diff).toBeCloseTo(3300, 0); // $3,000 x 1.1 markup, exactly once (not $6,600)
+  });
+  it('template R formula carries +I (Add$L&E not dead) in both templates', async () => {
+    for (const t of ['SHORT', 'LONG'] as const) {
+      const wb = await loadTemplate(t);
+      const mh = wb.getWorksheet('MANHOLES (1)')!;
+      expect(formulaOf(mh, 'R11')).toContain('+I11');
+      expect(formulaOf(mh, 'U11')).toBe('Q11+R11+S11');
+      expect(formulaOf(mh, 'T55')).toBe('R48+M57');
+    }
   });
 });

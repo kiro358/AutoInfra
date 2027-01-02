@@ -77,7 +77,7 @@ describe('generateQuote output', () => {
       })
     );
     const text = await quoteText(ex);
-    expect(text).toContain('30.6 m');
+    expect(text).toContain('33.0 m'); // PR98 lengths ceil to integer metre (11+11+11)
     expect(text).not.toContain('30.599999');
   });
 
@@ -91,7 +91,7 @@ describe('generateQuote output', () => {
       })
     );
     const text = await quoteText(ex);
-    expect(text).toContain('12.5 m + length TBD');
+    expect(text).toContain('13.0 m + length TBD'); // PR98 ceil 12.5 -> 13
     expect(text).toMatch(/length is TBD/);
   });
 

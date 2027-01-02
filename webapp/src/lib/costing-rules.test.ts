@@ -125,7 +125,7 @@ describe('priceTakeoff — sewers', () => {
       })
     );
     expect(out.sewers[0]).toMatchObject({ addMaterials: 1000, addLE: 500 }); // SME $100/$50 per m
-    expect(out.sewers[1]).toMatchObject({ addMaterials: 500, addLE: 250 });
+    expect(out.sewers[1]).toMatchObject({ addMaterials: 3000, addLE: 3000 }); // PR98 CONN $3k+$3k
     expect(out.sewers[2]).toMatchObject({ addMaterials: 880, addLE: 0 });
 
     const fees = out.sewers.slice(3).map((s) => s.runLabel);
@@ -147,8 +147,11 @@ describe('priceTakeoff — sewers', () => {
     expect(out.sewers[1].addMaterials).toBe(10 * DEFAULT_COSTING.standardFees.videoPerM);
   });
 
-  it('adds no fee rows when there are no sewers', () => {
-    expect(priceTakeoff(emptyFacts()).sewers).toHaveLength(0);
+  it('PR98 fee floor: LAYOUT/AS BUILT emitted even with no sewers (VIDEO $0)', () => {
+    const out = priceTakeoff(emptyFacts());
+    expect(out.sewers.map((x) => [x.runLabel, x.addMaterials])).toEqual([
+      ['VIDEO ($15/m)', 0], ['LAYOUT', 5000], ['AS BUILT', 5000],
+    ]);
   });
 });
 
@@ -191,7 +194,7 @@ describe('priceTakeoff — catchbasins, watermain', () => {
       })
     );
     expect(out.watermainSpecials[0]).toMatchObject({ anodeCost: 100, costEach: 0 });
-    expect(out.watermainValves[0]).toMatchObject({ boxCost: 285, anodeCost: 150, laborPerValve: 150 });
+    expect(out.watermainValves[0]).toMatchObject({ boxCost: 285, anodeCost: 150, laborPerValve: 0 }); // PR98 template $LAB/V blank
   });
 });
 
@@ -429,5 +432,59 @@ describe('PR95 exact-formula batch', () => {
       catchbasins: [{ type: 'SINGLE_CB', quantity: 2, wallThickness: null, depth: null }],
     }));
     expect(out.catchbasins.groups[0].depth).toBe(2.2);
+  });
+});
+
+describe('PR98 fees/constants exact-formula batch', () => {
+  const sewer = (runLabel: string, length: number | null) => ({
+    runLabel, isLineItem: false, length, pipeDiameter: 300, typeClass: 2.35, slope: 1, depth: 2,
+  });
+  it('CONN adder $3,000+$3,000 stacks with insulation (branch precedence)', () => {
+    const out = priceTakeoff(emptyFacts({ sewers: [sewer('MH1-MH2 CONN. /INS', 10), sewer('MH2-MH3 CONN.', 5)] }));
+    // insulation 10m x $100/$50 on top of connection $3,000/$3,000
+    expect(out.sewers[0]).toMatchObject({ addMaterials: 4000, addLE: 3500 });
+    expect(out.sewers[1]).toMatchObject({ addMaterials: 3000, addLE: 3000 });
+  });
+  it('T.S./chamber-class specials labour $3,000; fittings stay $0 labour', () => {
+    const out = priceTakeoff(emptyFacts({
+      watermainSpecials: [
+        { specialName: '300*150 T.S.,T.V.,B.', quantity: 1 },
+        { specialName: '150 VALVE CHAMBER', quantity: 1 },
+        { specialName: '150 DCV', quantity: 1 },
+        { specialName: '150 METER', quantity: 1 },
+        { specialName: '150 CHECK VALVE', quantity: 1 },
+        { specialName: '150*90 BEND', quantity: 2 },
+        { specialName: '150 TEE', quantity: 1 },
+      ],
+    }));
+    expect(out.watermainSpecials.map((x) => x.laborEach)).toEqual([3000, 3000, 3000, 3000, 3000, 0, 0]);
+    expect(out.withheld?.some((w) => /PR98 exact formula: T\.S\./.test(w.defaultApplied?.source ?? ''))).toBe(true);
+  });
+  it('lengths ceil to integer metre (sewer + WM); integer/null/zero untouched', () => {
+    const out = priceTakeoff(emptyFacts({
+      sewers: [sewer('MH1-MH2', 10.2), sewer('MH2-MH3', 10), sewer('MH3-MH4', null)],
+      watermain: [{ sizeAndType: '150mm', length: 43.1, pipeDiameter: 150, ocSc: 1.1, avgCover: 1.8 }],
+    }));
+    expect(out.sewers.slice(0, 3).map((x) => x.length)).toEqual([11, 10, null]);
+    expect(out.watermain[0].length).toBe(44);
+    // VIDEO on ceiled length, tracer = ceiled WM length
+    expect(out.sewers.find((x) => x.runLabel.includes('VIDEO'))?.addMaterials).toBe(21 * 15);
+    expect(out.watermainSpecials.find((x) => x.specialName === 'TRACER')?.quantity).toBe(44);
+  });
+  it('orifice adder $1,500+$500 (ORIFICE / /O.P. / OCS), plain MH untouched', () => {
+    const st = (description: string) => ({
+      description, topElevation: 100, lowInvert: 97, highInvert: null, pipeOutDiameter: 300, structureType: null, depth: null,
+    });
+    const out = priceTakeoff(emptyFacts({
+      structures: [st('MH 3/O.P.'), st('MH 4 ORIFICE PLATE'), st('OCS 1'), st('MH 5')],
+    }));
+    expect(out.manholes.map((m) => [m.addMaterials, m.addLE])).toEqual([
+      [1500, 500], [1500, 500], [1500, 500], [0, 0],
+    ]);
+  });
+  it('valve labour removed (template blank, corpus modal $0)', () => {
+    expect(DEFAULT_COSTING.watermain.valveLaborPerValve).toBe(0);
+    const out = priceTakeoff(emptyFacts({ watermainValves: [{ valveSize: '150mm', quantity: 3 }] }));
+    expect(out.watermainValves[0].laborPerValve).toBe(0);
   });
 });

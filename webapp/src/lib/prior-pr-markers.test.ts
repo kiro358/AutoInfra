@@ -61,6 +61,9 @@ const MARKERS: Array<[string, string, string]> = [
   ['lib/callout-parser.ts', 'PR96: tapping-sleeve connection callouts', 'PR96 tapping-sleeve capture (flag blank, SME price)'],
   ['lib/callout-parser.ts', 'ELEV_PIPE_DIA', 'PR96 elevation pipe-diameter grammar'],
   ['lib/spreadsheet.ts', 'PR96 (audit classes 8/12)', 'PR96 blank-cost specials flag'],
+  ['lib/costing-rules.ts', 'PR98 exact formula: T.S./chamber-class specials labour', 'PR98 T.S. labour $3,000'],
+  ['lib/spreadsheet.ts', 'PR98 TESTING gate', 'PR98 TESTING zero when no WM captured'],
+  ['lib/spreadsheet.ts', 'PR98 silent-underprice flag', 'PR98 specials $225 flag'], 
 ];
 
 describe('prior-PR markers survive rebases', () => {

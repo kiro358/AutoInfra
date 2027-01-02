@@ -818,3 +818,17 @@ describe('PR97 CB same-type group overwrite guard', () => {
     expect(val(wb, 'MANHOLES (1)', 'C54')).toBe(2);
   });
 });
+
+describe('PR96 blank-cost specials flag', () => {
+  it('flags a captured tapping sleeve as blank-price/PARTIAL, not silently $225', async () => {
+    const ex = priceTakeoff(facts({
+      watermain: [{ sizeAndType: '150mm', length: 43, pipeDiameter: 150, ocSc: 1.1, avgCover: 1.8 }],
+      watermainSpecials: [{ specialName: '300*150 T.S.,T.V.,B.', quantity: 1 }],
+    }));
+    const report: PopulateReport = { summaryCells: {}, summaryErrors: [] };
+    await populateTemplate(ex, PARAMS, report);
+    expect(report.totals?.blankPriceCount).toBeGreaterThanOrEqual(1);
+    expect(report.totals?.incompleteSections).toContain('WATERMAIN');
+    expect(ex.warnings.some((w) => w.includes('300*150 T.S.,T.V.,B.') && w.includes('price by hand'))).toBe(true);
+  });
+});

@@ -1449,8 +1449,14 @@ function fillWatermain(
       const row = sp.firstRow + idx;
       if (!(special.quantity > 0)) {
         adjustments.blankPrice.push({ section: 'WATERMAIN', label: special.specialName, reason: 'no quantity read — special not priced' });
-      } else if (!special.costEach && !special.anodeCost && !special.laborEach && !special.thrustBlock) {
-        adjustments.blankPrice.push({ section: 'WATERMAIN', label: special.specialName, reason: 'no unit cost read — special not priced' });
+      } else if (!special.costEach && !/^TRACER$/i.test(special.specialName)) {
+        // PR96 (audit classes 8/12): a captured fitting with no unit
+        // cost writes at anode+thrust only (~$225) — that is a partial
+        // price, not a priced row, and it was silent because anodeCost
+        // is non-zero. Flag it blank-price/PARTIAL by name; the unit
+        // price itself is SME-gated (tapping sleeves especially).
+        // TRACER is exempt: the template's own row prices it.
+        adjustments.blankPrice.push({ section: 'WATERMAIN', label: special.specialName, reason: 'no unit cost read — fitting captured but priced at anode/thrust only; price by hand' });
       }
       setCellValue(spSheet, `B${row}`, special.specialName);
       setCellValue(spSheet, `C${row}`, special.quantity || undefined);

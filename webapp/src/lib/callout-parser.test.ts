@@ -3,7 +3,7 @@ import {
   parseRunCallout, parseStructureLabel, parseElevation, parseWatermainCallout,
   isDanglingRunHead, isRunContinuation, isLengthOnlyRunHead, isDiameterBearingFragment,
   parseColFragJoin, parseSubdrainCallout, HASH_STRUCTURE_HEADER_RE,
-  parseScheduleRunRow, parseComponentStructures,
+  parseScheduleRunRow, parseComponentStructures, parseStructureSizeLine, parseWatermainSpecial, parseWatermainSpecials,
 } from './callout-parser';
 
 describe('parseRunCallout', () => {
@@ -1006,3 +1006,127 @@ describe('PR25 grammar extensions', () => {
   });
 });
 
+
+// PR96 Batch A grammar (free-wins audit classes 1/6/8/9/15). Every line
+// below is verbatim from a baseline debug-bundle transcript warning or
+// block (project noted); the pre-PR96 grammar dropped each whole.
+describe('parseElevation — PR96 variants', () => {
+  it('reads the trailing pipe diameter in its census spellings', () => {
+    expect(parseElevation('S Inv=245.34 (200)')).toEqual({ type: 'INV', direction: 'S', value: 245.34, pipeDiameterMm: 200 });
+    expect(parseElevation('W INV=103.56 250Ø')).toEqual({ type: 'INV', direction: 'W', value: 103.56, pipeDiameterMm: 250 });
+    expect(parseElevation('S INV: 101.55 375mmØ')).toEqual({ type: 'INV', direction: 'S', value: 101.55, pipeDiameterMm: 375 });
+    expect(parseElevation('E INV = 220.45 (Ø1200)')).toEqual({ type: 'INV', direction: 'E', value: 220.45, pipeDiameterMm: 1200 });
+    expect(parseElevation('S INV 218.61Ø300')).toEqual({ type: 'INV', direction: 'S', value: 218.61, pipeDiameterMm: 300 });
+    expect(parseElevation('N Inv = 212.80 m (200 mm)')).toEqual({ type: 'INV', direction: 'N', value: 212.8, pipeDiameterMm: 200 });
+    expect(parseElevation('S.INV=102.16 250Ø')).toEqual({ type: 'INV', direction: 'S', value: 102.16, pipeDiameterMm: 250 });
+  });
+
+  it('reads the direction glued after the value (159/177)', () => {
+    expect(parseElevation('INV.=180.31NW')).toEqual({ type: 'INV', direction: 'NW', value: 180.31 });
+    expect(parseElevation('INV.=346.954SE')).toEqual({ type: 'INV', direction: 'SE', value: 346.954 });
+    expect(parseElevation('INV.=180.01E')).toEqual({ type: 'INV', direction: 'E', value: 180.01 });
+  });
+
+  it('reads keyword-less directional inverts that state a diameter (154/061)', () => {
+    expect(parseElevation('N 183.69 (150mmØ)')).toEqual({ type: 'INV', direction: 'N', value: 183.69, pipeDiameterMm: 150 });
+    expect(parseElevation('E 300Ø 348.25')).toEqual({ type: 'INV', direction: 'E', value: 348.25, pipeDiameterMm: 300 });
+    expect(parseElevation('S 250Ø INV.181.45')).toEqual({ type: 'INV', direction: 'S', value: 181.45, pipeDiameterMm: 250 });
+    // Without the diameter the bare form stays block-seam-only (PR42).
+    expect(parseElevation('N 183.69')).toBeNull();
+  });
+
+  it('reads TC / T/C / RM / TOP OF MH / SAN INV / value-first RIM', () => {
+    expect(parseElevation('TC=247.70')).toEqual({ type: 'TG', direction: null, value: 247.7 });
+    expect(parseElevation('T/C 266.68')).toEqual({ type: 'TG', direction: null, value: 266.68 });
+    expect(parseElevation('RM 100.31')).toEqual({ type: 'TG', direction: null, value: 100.31 });
+    expect(parseElevation('TOP OF MH 142.70')).toEqual({ type: 'TG', direction: null, value: 142.7 });
+    expect(parseElevation('SAN INV 291.64')).toEqual({ type: 'INV', direction: null, value: 291.64 });
+    expect(parseElevation('104.42 - RIM ELEV')).toEqual({ type: 'TG', direction: null, value: 104.42 });
+  });
+
+  it('whole-line anchor and range guards still refuse non-elevations', () => {
+    expect(parseElevation('T/G = 0.00')).toBeNull();
+    expect(parseElevation('S INV = -2.30 (Ø250)')).toBeNull();
+    expect(parseElevation('701.010 - RIM ELEV')).toBeNull();
+    expect(parseElevation('INV.=180.31NW TO BE CONFIRMED')).toBeNull();
+    expect(parseElevation('TC=247.70 (600x600mm)')).toBeNull();
+    expect(parseElevation('S Inv=245.34 (25)')).toBeNull();
+  });
+});
+
+describe('parseStructureSizeLine — PR96 bare dia / grate / schedule dia', () => {
+  it('reads the bare diameter spellings', () => {
+    expect(parseStructureSizeLine('1200mm')).toEqual({ diameterMm: 1200, grateMm: null });
+    expect(parseStructureSizeLine('(1200mmØ)')).toEqual({ diameterMm: 1200, grateMm: null });
+    expect(parseStructureSizeLine('1200')).toEqual({ diameterMm: 1200, grateMm: null, bare: true });
+    expect(parseStructureSizeLine('1500')).toEqual({ diameterMm: 1500, grateMm: null, bare: true });
+  });
+  it('reads grate plan sizes as grate evidence, never a manhole diameter', () => {
+    expect(parseStructureSizeLine('600x600mm')).toEqual({ diameterMm: null, grateMm: [600, 600] });
+    expect(parseStructureSizeLine('600mm x 600mm')).toEqual({ diameterMm: null, grateMm: [600, 600] });
+    expect(parseStructureSizeLine('1200mm x 600mm')).toEqual({ diameterMm: null, grateMm: [1200, 600] });
+    expect(parseStructureSizeLine('600x600')).toEqual({ diameterMm: null, grateMm: [600, 600] });
+  });
+  it('refuses non-sizes', () => {
+    expect(parseStructureSizeLine('701.010')).toBeNull();
+    expect(parseStructureSizeLine('600mm')).toBeNull();
+    expect(parseStructureSizeLine('1200mmØ CONC STM')).toBeNull();
+  });
+  it('rebuilds the letter-series schedule label MHA1 as MH 1A', () => {
+    expect(parseStructureLabel('MHA1')).toMatchObject({ label: 'MH 1A', kind: 'MH' });
+    expect(parseStructureLabel('MHA1 249C')).toMatchObject({ label: 'MH 1A', kind: 'MH' });
+  });
+});
+
+describe('PR96 insulation verb form', () => {
+  it('flags (INSULATE) runs (058 verbatim)', () => {
+    expect(parseRunCallout('8.0m - 200mmØ STORM @ 0.7% (INSULATE)')!.insulated).toBe(true);
+    expect(parseRunCallout('30.0m - 200mmØ SAN @ 1.0% INSPECTION PORT')!.insulated).toBeUndefined();
+  });
+});
+
+describe('PR96 watermain specials — bare valve, tapping sleeve, dia guards', () => {
+  it('reads bare VALVE / VALVE AND BOX with size adjacency (056 verbatim)', () => {
+    expect(parseWatermainSpecial('300mmØ VALVE')).toEqual({ name: '300 mm', quantity: 1, kind: 'valve' });
+    expect(parseWatermainSpecial('100mmØ VALVE')).toEqual({ name: '100 mm', quantity: 1, kind: 'valve' });
+    expect(parseWatermainSpecial('300mm GATE VALVE AND BOX')).toEqual({ name: '300 mm', quantity: 1, kind: 'valve' });
+    expect(parseWatermainSpecial('300 V&B')).toEqual({ name: '300 mm', quantity: 1, kind: 'valve' });
+    expect(parseWatermainSpecial('150mm VALVE AND BOX')).toEqual({ name: '150 mm', quantity: 1, kind: 'valve' });
+    // Size must sit immediately before the valve noun.
+    expect(parseWatermainSpecial('200mmØ CHECK VALVE IN CHAMBER')).toBeNull();
+    expect(parseWatermainSpecial('EX. 2400mm DRAIN VALVE CHAMBER')).toBeNull();
+    expect(parseWatermainSpecial('1500mmØ VALVE CHAMBER')).toBeNull();
+    expect(parseWatermainSpecial('PR. GATE VALVE AND BOX')).toBeNull();
+  });
+
+  it('captures tapping-sleeve connections, one per new size (124 verbatim)', () => {
+    expect(parseWatermainSpecials(
+      'CONNECT PR. 150Ø PVC FIRELINE AND 100Ø PVC DOMESTIC WATERMAIN TO EX. 300Ø WATERMAIN WITH TAPPING SLEEVE, VALVE AND VALVE BOX',
+    )).toEqual([
+      { name: '300*150 T.S.,T.V.,B.', quantity: 1, kind: 'special' },
+      { name: '300*100 T.S.,T.V.,B.', quantity: 1, kind: 'special' },
+    ]);
+    expect(parseWatermainSpecials('CONNECT PROP. 150mm W TO EX. 300mm WTM w/ TAPPING SLEEVE AND VALV PER T-1104.02-3'))
+      .toEqual([{ name: '300*150 T.S.,T.V.,B.', quantity: 1, kind: 'special' }]);
+    expect(parseWatermainSpecials('PROP. 400mm TIE-IN TO EXISTING 900mm WATER TRANSMISSION MAIN VIA TAPPING SLEEVE AND VALVE PER RH 413.010'))
+      .toEqual([{ name: '900*400 T.S.,T.V.,B.', quantity: 1, kind: 'special' }]);
+    // New size not stated: capture what was stated, name the gap (177/139).
+    expect(parseWatermainSpecials('CONNECT TO EXISTING 300mmØ WTM WITH TAPPING SLEEVE AND VALVE'))
+      .toEqual([{ name: '300 T.S.,T.V.,B. (new size not stated)', quantity: 1, kind: 'special' }]);
+    expect(parseWatermainSpecials('CONNECT TO EXISTING 100mmØ WATERMAIN WITH TAPPING SLEEVE AND VALVE USING WET TAP PROCEDURE.'))
+      .toEqual([{ name: '100 T.S.,T.V.,B. (new size not stated)', quantity: 1, kind: 'special' }]);
+    // No connection conjunction, no capture.
+    expect(parseWatermainSpecials('TAPPING SLEEVE')).toEqual([]);
+    expect(parseWatermainSpecials('TAPPING SLEEVE SHALL BE PROVIDED')).toEqual([]);
+  });
+
+  it('hardens one-lock / riser / valve diameters and plurals', () => {
+    expect(parseWatermainSpecial('150 ONE LOCKS')).toEqual({ name: '150 One Locks', quantity: 1, kind: 'special' });
+    expect(parseWatermainSpecial('200mm RISERS')).toEqual({ name: '200mm RISER', quantity: 1, kind: 'special' });
+    expect(parseWatermainSpecial('15*11.25 BEND')).toBeNull();
+    expect(parseWatermainSpecial('11.25° BEND')).toBeNull();
+    expect(parseWatermainSpecial('1200mm ONE LOCK')).toBeNull();
+    expect(parseWatermainSpecial('1200mm RISER')).toBeNull();
+    expect(parseWatermainSpecial('38mm VALVE')).toBeNull();
+  });
+});

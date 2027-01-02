@@ -1249,3 +1249,22 @@ describe('PR97 dedupe/scope at reconcile', () => {
     expect(noEvidence.watermainSpecials).toHaveLength(1);
   });
 });
+
+describe('gateWatermainSpecials — PR96 tapping sleeve exemption', () => {
+  it('keeps a tapping sleeve whose existing-main diameter is not a formed main', async () => {
+    const { gateWatermainSpecials } = await import('./reconcile');
+    const out = gateWatermainSpecials({
+      watermain: [{ sizeAndType: '150mm', length: 10, pipeDiameter: 150, ocSc: null, avgCover: null }],
+      watermainSpecials: [
+        { specialName: '300*150 T.S.,T.V.,B.', quantity: 1 },
+        { specialName: '300 T.S.,T.V.,B. (new size not stated)', quantity: 1 },
+        { specialName: '300*200 REDUCER', quantity: 1 },
+      ],
+      watermainValves: [],
+    }, {});
+    expect(out.specials.map((s) => s.specialName)).toEqual([
+      '300*150 T.S.,T.V.,B.', '300 T.S.,T.V.,B. (new size not stated)',
+    ]);
+    expect(out.dropped).toEqual(['300*200 REDUCER']);
+  });
+});

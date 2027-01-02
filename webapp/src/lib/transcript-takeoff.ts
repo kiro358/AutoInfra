@@ -10,7 +10,8 @@
  * mirrors rather than re-deriving.
  */
 import {
-  parseRunCallout, parseStructureLabel, parseElevation, parseWatermainCallout, parseWatermainSpecial,
+  parseRunCallout, parseStructureLabel, parseElevation, parseWatermainCallout, parseWatermainSpecials,
+  parseStructureSizeLine,
   parseScheduleRunRow, parseComponentStructures,
   structureDescription, chamberWarning, HASH_STRUCTURE_HEADER_RE,
   isDanglingRunHead, isRunContinuation, isLengthOnlyRunHead, parseColFragJoin,
@@ -593,7 +594,6 @@ function parseDetachedElevation(
 // tried independently as a run / watermain callout. Returns whether the
 // grammar made sense of ANY of the lines (used to decide whether an
 // unparseable schedule row deserves a warning).
-const STANDALONE_SIZE_RE = /^\s*\(?\s*(\d{3,4})\s*(?:MM)?\s*[ØO]\s*\)?\s*$/i;
 
 function processLines(lines: string[], out: Sink, warnings: string[], tile: number): boolean {
   const structureLine = lines.find((l) => parseStructureLabel(l));
@@ -603,14 +603,21 @@ function processLines(lines: string[], out: Sink, warnings: string[], tile: numb
 
     let topElevation: number | null = null;
     let diameterMm = parsed.diameterMm;
+    // PR96: largest pipe diameter stated on this block's invert lines
+    // ("S Inv=245.34 (200)") — the structure's pipe-out evidence.
+    let pipeOutDiameter: number | null = null;
     const inverts: number[] = [];
     const cbType = cbKindType(parsed.kind);
     for (const line of lines) {
       if (line === structureLine) continue;
-      // The size is often wrapped onto its own line: "PROP STM MH 100 / (2400 mmØ) / ...".
-      const size = STANDALONE_SIZE_RE.exec(line);
+      // The size is often wrapped onto its own line: "PROP STM MH 100 /
+      // (2400 mmØ) / ...". PR96: also the bare schedule diameter
+      // ("CBMH 1* | 1200mm | 701.010 | ...", "MH1 | 1500 | 701.020")
+      // and the CB grate plan size ("600x600mm") — grate evidence is
+      // recognized and consumed, never read as a manhole diameter.
+      const size = parseStructureSizeLine(line);
       if (size) {
-        diameterMm ??= parseInt(size[1], 10);
+        if (!cbType && size.diameterMm !== null) diameterMm ??= size.diameterMm;
         continue;
       }
       // PR39: a line parseElevation cannot read may still be this block's
@@ -647,6 +654,9 @@ function processLines(lines: string[], out: Sink, warnings: string[], tile: numb
         topElevation = e.value;
       } else {
         inverts.push(e.value);
+        if (e.pipeDiameterMm !== undefined) {
+          pipeOutDiameter = Math.max(pipeOutDiameter ?? 0, e.pipeDiameterMm);
+        }
         // PR42: a catchbasin-GROUP block's inverts are about to be discarded
         // (the group records only its label). Keep them as tile-scoped
         // orphans — see the adoption pass at the end of assembly.
@@ -684,7 +694,7 @@ function processLines(lines: string[], out: Sink, warnings: string[], tile: numb
         topElevation,
         lowInvert: inverts.length ? Math.min(...inverts) : null,
         highInvert: inverts.length >= 2 ? Math.max(...inverts) : null,
-        pipeOutDiameter: null,
+        pipeOutDiameter,
         structureType: parsed.kind === 'CHAMBER' ? 'CHAMBER' : null,
         depth: null,
         diameter: diameterMm,
@@ -807,13 +817,24 @@ function processLines(lines: string[], out: Sink, warnings: string[], tile: numb
     }
   }
   // PR72: explicit WM fittings (tee/bend/valve/hydrant/…) — max qty per
-  // name so tile overlap cannot multiply one fitting.
-  for (const line of lines) {
-    const sp = parseWatermainSpecial(line);
-    if (!sp) continue;
-    matched = true;
-    const map = sp.kind === 'valve' ? out.wmValves : out.wmSpecials;
-    map.set(sp.name, Math.max(map.get(sp.name) ?? 0, sp.quantity));
+  // name so tile overlap cannot multiply one fitting. PR96: a tapping
+  // connection callout split across schedule cells ("CONNECT PROP. |
+  // 150mmØ WTM TO EX. | 300mmØ WTM W/ | TAPPING SLEEVE & | VALVE",
+  // 159) only reads whole, so the joined line is tried for the
+  // tapping conjunction alone — never for general fittings, which
+  // cell-combination could otherwise mint from a table.
+  const specialLines = lines.some((l) => /TAPPING\s+SLEEVE/i.test(l))
+    ? [...lines, lines.join(' ')]
+    : lines;
+  for (let li = 0; li < specialLines.length; li++) {
+    const line = specialLines[li];
+    const isJoined = li >= lines.length;
+    for (const sp of parseWatermainSpecials(line)) {
+      if (isJoined && !/T\.S\./.test(sp.name)) continue;
+      matched = true;
+      const map = sp.kind === 'valve' ? out.wmValves : out.wmSpecials;
+      map.set(sp.name, Math.max(map.get(sp.name) ?? 0, sp.quantity));
+    }
   }
   return matched;
 }
@@ -1178,7 +1199,19 @@ export function assembleTranscriptTakeoff(
     // reset per page, so a non-increasing tile number starts a new page.
     if (tile.tile <= prevTileNum) out.currentPage++;
     prevTileNum = tile.tile;
-    for (const block of usableBlocks(tile)) {
+    for (const rawBlock of usableBlocks(tile)) {
+      // PR96: a schedule cell can carry two visual lines in one string
+      // ("NW 229.59\nSE 229.49", 087 structure schedule) — split before
+      // assembly so each elevation reads on its own line.
+      const block = rawBlock.flatMap((l) => {
+        if (l.includes(' | ') || !l.includes('\n')) return [l];
+        const parts = l.split('\n').map((x) => x.trim()).filter(Boolean);
+        // Only a structure-headed stack ("CB5\\nTOP=350.07\\nW 250Ø
+        // 348.08", 061) is split: a crossing/prose stack split apart
+        // mints runs from its fragments ("825ø STM INV=347.52m" read
+        // as a 349m run, 061).
+        return parseStructureLabel(parts[0]) ? parts : [l];
+      });
       const joined = joinBlockLines(block, !s4Disabled, () => { out.stats.colFragJoins++; });
       // S11 chamber/OGS (PR70): candidate/suspect census over the block's
       // lines with block context (stated area/volume/elevations). Forming
@@ -1222,7 +1255,8 @@ export function assembleTranscriptTakeoff(
       const remaining: string[] = [];
       for (const line of joined) {
         if (line.includes(' | ')) {
-          const rawCells = line.split(' | ').map((c) => c.trim());
+          const rawCells = line.split(' | ')
+            .flatMap((c) => c.split('\n').map((x) => x.trim()).filter(Boolean));
           // Run-schedule rows first: a row shaped (id | length | diameter |
           // material | slope) is ONE pipe whose fields live in separate
           // cells. Split apart below, no cell parses alone and the run is

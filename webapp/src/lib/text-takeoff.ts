@@ -6,7 +6,8 @@
  */
 import { PageText, PositionedText } from './pdf-text';
 import {
-  parseRunCallout, parseStructureLabel, parseElevation, parseWatermainCallout, parseWatermainSpecial,
+  parseRunCallout, parseStructureLabel, parseElevation, parseWatermainCallout, parseWatermainSpecials,
+  parseStructureSizeLine,
   isDanglingRunHead, isRunContinuation, isLengthOnlyRunHead, isDiameterBearingFragment,
   parseColFragJoin, parseSubdrainCallout, ParsedStructure,
   parseComponentStructures,
@@ -193,13 +194,13 @@ export function assembleTextTakeoff(
     }
 
     // Step 2: classify each merged line. Step 4 (filter existing) is applied inline.
-    const liveStructures: { parsed: ParsedStructure; x: number; y: number; topElevation: number | null; inverts: number[]; evidence: string }[] = [];
-    const elevations: { type: 'TG' | 'INV'; value: number; x: number; y: number }[] = [];
+    const liveStructures: { parsed: ParsedStructure; x: number; y: number; topElevation: number | null; inverts: number[]; pipeOutDiameter: number | null; diameterMm: number | null; evidence: string }[] = [];
+    const elevations: { type: 'TG' | 'INV'; value: number; pipeDiameterMm?: number; x: number; y: number }[] = [];
+    const sizeLines: { diameterMm: number; x: number; y: number }[] = [];
 
     for (const line of lines) {
       if (/HYDRANT/i.test(line.text)) hydrantLines.push(line.text);
-      const sp = parseWatermainSpecial(line.text);
-      if (sp) {
+      for (const sp of parseWatermainSpecials(line.text)) {
         const map = sp.kind === 'valve' ? wmValves : wmSpecials;
         map.set(sp.name, Math.max(map.get(sp.name) ?? 0, sp.quantity));
       }
@@ -265,21 +266,29 @@ export function assembleTextTakeoff(
           }
         }
         if (!structure.existing) {
-          liveStructures.push({ parsed: structure, x: line.x, y: line.y, topElevation: null, inverts: [], evidence: line.text });
+          liveStructures.push({ parsed: structure, x: line.x, y: line.y, topElevation: null, inverts: [], pipeOutDiameter: null, diameterMm: structure.diameterMm, evidence: line.text });
           // PR25: component structures named in the host's callout parentheses
           // ("CBMH33 (OGS3-EF04)") are separate takeoff rows — see
           // parseComponentStructures. Same coordinates as the host; the host
           // was pushed first, so step 3's nearest-elevation attachment (first
           // wins on ties) keeps the block's readings on the host.
           for (const component of parseComponentStructures(line.text)) {
-            liveStructures.push({ parsed: component, x: line.x, y: line.y, topElevation: null, inverts: [], evidence: line.text });
+            liveStructures.push({ parsed: component, x: line.x, y: line.y, topElevation: null, inverts: [], pipeOutDiameter: null, diameterMm: component.diameterMm, evidence: line.text });
           }
         }
         continue;
       }
       const elevation = parseElevation(line.text);
       if (elevation) {
-        elevations.push({ type: elevation.type, value: elevation.value, x: line.x, y: line.y });
+        elevations.push({ type: elevation.type, value: elevation.value, pipeDiameterMm: elevation.pipeDiameterMm, x: line.x, y: line.y });
+        continue;
+      }
+      // PR96: stated size on its own line ("1200mm" beside the label).
+      // The bare unit-less schedule form is refused here — in the text
+      // layer a bare number is not size evidence (see callout-parser).
+      const sizeLine = parseStructureSizeLine(line.text);
+      if (sizeLine && !sizeLine.bare) {
+        if (sizeLine.diameterMm !== null) sizeLines.push({ diameterMm: sizeLine.diameterMm, x: line.x, y: line.y });
         continue;
       }
       const wm = parseWatermainCallout(line.text);
@@ -327,7 +336,23 @@ export function assembleTextTakeoff(
       }
       if (best === -1) continue;
       if (e.type === 'TG') liveStructures[best].topElevation = e.value;
-      else liveStructures[best].inverts.push(e.value);
+      else {
+        liveStructures[best].inverts.push(e.value);
+        if (e.pipeDiameterMm !== undefined) {
+          liveStructures[best].pipeOutDiameter = Math.max(liveStructures[best].pipeOutDiameter ?? 0, e.pipeDiameterMm);
+        }
+      }
+    }
+    // PR96: attach each stated size to the nearest structure still
+    // missing one, same radius as elevations.
+    for (const sz of sizeLines) {
+      let best = -1, bestD = Infinity;
+      for (let i = 0; i < liveStructures.length; i++) {
+        if (liveStructures[i].diameterMm !== null) continue;
+        const d = dist(sz, liveStructures[i]);
+        if (d <= 100 && d < bestD) { bestD = d; best = i; }
+      }
+      if (best !== -1) liveStructures[best].diameterMm = sz.diameterMm;
     }
 
     // Step 5: CB/DCB/DICB/DDICB become catchbasin group counts; the rest are structures.
@@ -353,10 +378,10 @@ export function assembleTextTakeoff(
           topElevation: s.topElevation,
           lowInvert: s.inverts.length ? Math.min(...s.inverts) : null,
           highInvert: s.inverts.length >= 2 ? Math.max(...s.inverts) : null,
-          pipeOutDiameter: null,
+          pipeOutDiameter: s.pipeOutDiameter,
           structureType: s.parsed.kind === 'CHAMBER' ? 'CHAMBER' : null,
           depth: null,
-          diameter: s.parsed.diameterMm,
+          diameter: s.diameterMm,
           source: { method: 'text-layer', page: page.page, evidence: s.evidence },
         });
         if (s.parsed.kind === 'CHAMBER') warnings.push(chamberWarning(s.parsed.label, []));

@@ -23,6 +23,9 @@ import { withConfidence } from './confidence';
 import { appendCoverageWarnings } from './coverage-checks';
 import { appendPhysicsWarnings } from './physics-checks';
 import { normalizeLabel } from './compare-facts';
+import {
+  analyzeCbScope, cbBlockHasContext, cbOccurrenceForm, classifyHydrantEvidence, CbOccurrence,
+} from './dedupe-scope';
 import { TakeoffFacts, StructureFact, SewerFact, WatermainFact, CatchbasinGroupFact, TileTranscript, FactSource, SpecialistFiring, WithheldItem } from './types';
 
 function cbKindType(kind: ParsedStructure['kind']): CatchbasinGroupFact['type'] | null {
@@ -143,6 +146,12 @@ interface EnumerationScope {
   cbLabels: Map<CatchbasinGroupFact['type'], Set<string>>;
   /** Normalized structure descriptions seen only inside enumeration clusters. */
   structureLabels: Set<string>;
+  /** PR97: CB labels excluded by the plain-enumeration (129) / EX-hash
+   *  schedule (094) scope analysis — label-level, any occurrence form. */
+  cbScopeExcluded: Map<CatchbasinGroupFact['type'], Set<string>>;
+  /** PR97: surviving context-label count per CB type (reconcile cap). */
+  cbScopeCaps: Map<CatchbasinGroupFact['type'], number>;
+  cbScopeReasons: string[];
 }
 
 const ENUMERATION_MIN_LABELS = 40;
@@ -285,7 +294,45 @@ function analyzeEnumerationScope(transcripts: TileTranscript[]): EnumerationScop
     }
   }
 
-  return { cbLabels, structureLabels };
+  // (c) PR97 CB scope: plain enumeration (129) + EX-hash schedule (094).
+  // Occurrences are collected with block context (invert/grate) and raw
+  // form/status, including existing labels and hash schedule cells the
+  // assembler itself does not harvest — they are scope evidence.
+  const cbOcc: CbOccurrence[] = [];
+  let page = 0;
+  let prevTile = -Infinity;
+  for (const tile of transcripts) {
+    if (tile.tile <= prevTile) page++;
+    prevTile = tile.tile;
+    for (const block of usableBlocks(tile)) {
+      const joined = joinBlockLines(block);
+      const blockContext = cbBlockHasContext(joined);
+      for (const line of joined) {
+        const cells = line.includes(' | ') ? line.split(' | ').map((c) => c.trim()) : [line];
+        for (const cell of cells) {
+          const parsed = parseStructureLabel(cell);
+          if (!parsed) continue;
+          const cbType = cbKindType(parsed.kind);
+          if (!cbType) continue;
+          const key = normalizeLabel(parsed.label);
+          if (!key) continue;
+          const { form, status } = cbOccurrenceForm(cell);
+          cbOcc.push({
+            type: cbType, key, num: labelSequenceNumber(key), form,
+            status: parsed.existing ? 'existing' : status,
+            context: line.includes(' | ') ? cbBlockHasContext([line]) : blockContext,
+            cluster: `tile ${tile.tile} (page ${page})`,
+          });
+        }
+      }
+    }
+  }
+  const cbScope = analyzeCbScope(cbOcc);
+
+  return {
+    cbLabels, structureLabels,
+    cbScopeExcluded: cbScope.excluded, cbScopeCaps: cbScope.caps, cbScopeReasons: cbScope.reasons,
+  };
 }
 
 /**
@@ -309,6 +356,7 @@ function noteMention(sink: Sink, line: string): void {
     // the coverage check — they were deliberately not counted, not lost. A
     // plain occurrence of the same label mentions (and counts) as usual.
     if (sink.scope.cbLabels.get(cbType)?.has(norm) && hyphenatedCbOccurrence(line, parsed)) return;
+    if (sink.scope.cbScopeExcluded.get(cbType)?.has(norm)) return;
     const byLabel = sink.mentionedCatchbasins.get(cbType) ?? new Map<string, string>();
     if (!byLabel.has(norm)) byLabel.set(norm, parsed.label);
     sink.mentionedCatchbasins.set(cbType, byLabel);
@@ -612,8 +660,9 @@ function processLines(lines: string[], out: Sink, warnings: string[], tile: numb
       // is warned about at the end of assembly). A plain occurrence of the
       // same label still counts: the label was seen on a plan.
       const enumerationOccurrence =
-        out.scope.cbLabels.get(cbType)?.has(normalizeLabel(parsed.label)) &&
-        hyphenatedCbOccurrence(structureLine, parsed);
+        (out.scope.cbLabels.get(cbType)?.has(normalizeLabel(parsed.label)) &&
+          hyphenatedCbOccurrence(structureLine, parsed)) ||
+        (out.scope.cbScopeExcluded.get(cbType)?.has(normalizeLabel(parsed.label)) ?? false);
       if (!enumerationOccurrence) {
         const labels = out.catchbasinLabels.get(cbType) ?? new Set<string>();
         labels.add(normalizeLabel(parsed.label));
@@ -1104,7 +1153,7 @@ export function assembleTranscriptTakeoff(
     // S7's detector: disabled → an empty scope, so every consumer
     // (occurrence exclusion, mention accounting) keeps everything.
     scope: s7Disabled
-      ? { cbLabels: new Map(), structureLabels: new Set() }
+      ? { cbLabels: new Map(), structureLabels: new Set(), cbScopeExcluded: new Map(), cbScopeCaps: new Map(), cbScopeReasons: [] }
       : analyzeEnumerationScope(transcripts),
     demotedStructures: [],
     sewers: [],
@@ -1297,6 +1346,41 @@ export function assembleTranscriptTakeoff(
     const adoptionWarnings = adoptOrphanInverts(out);
     orphanAdoptions = adoptionWarnings.length;
     warnings.push(...adoptionWarnings);
+  }
+
+  // PR97 CB scope: warn the demotions and record the surviving
+  // context-label count as a withheld scope cap, so reconcile caps a
+  // group another path counted from the enumeration/schedule.
+  for (const reason of out.scope.cbScopeReasons) {
+    warnings.push(`Scope: ${reason} (PR97). If this contract covers the excluded catchbasins, count them manually.`);
+  }
+  for (const [type, cap] of out.scope.cbScopeCaps) {
+    enumerationExclusions += out.scope.cbScopeExcluded.get(type)?.size ?? 0;
+    out.withheld.push({
+      entity: type, field: 'scope', kind: 'withheld',
+      question: `Catchbasin count for ${type} capped at the ${cap} label(s) carrying invert/grate context or a proposed status; the remaining labels arrive only as a site-wide enumeration or existing-condition schedule (PR97). Confirm the catchbasin scope.`,
+      defaultApplied: { value: cap, source: 'PR97 CB enumeration/EX-hash context count' },
+    });
+  }
+
+  // PR97 hydrant scope: EX/REMOVE-only evidence (058/069/108) — suppress
+  // any hydrant counted here and record the withheld scope item that
+  // kills a hydrant another path invented from the same evidence at
+  // reconcile. No-evidence hydrants are a policy call and survive.
+  if (!s7Disabled) {
+    const hydrantBlocks: string[] = [];
+    for (const tile of transcripts) {
+      for (const block of usableBlocks(tile)) hydrantBlocks.push(block.join(' | '));
+    }
+    if (classifyHydrantEvidence(hydrantBlocks) === 'existing-only') {
+      out.wmSpecials.delete('HYDRANT ASSEMBLY');
+      out.withheld.push({
+        entity: 'HYDRANT ASSEMBLY', field: 'scope', kind: 'withheld',
+        question: 'Every hydrant mention in the transcripts is existing/removal only, with no proposed hydrant (PR97) — no hydrant assembly counted. If a new hydrant is in scope, add it manually.',
+        defaultApplied: { value: 0, source: 'PR97 hydrant existing/removal-only evidence' },
+      });
+      warnings.push('Scope: hydrant evidence is existing/removal only — no hydrant assembly counted (PR97).');
+    }
   }
 
   const catchbasins: CatchbasinGroupFact[] = Array.from(out.catchbasinLabels.entries()).map(([type, labels]) => ({

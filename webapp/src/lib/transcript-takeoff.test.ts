@@ -829,3 +829,47 @@ describe('fragmented watermain callouts (PR80)', () => {
     expect(dias).toEqual([50, 150, 200]);
   });
 });
+
+describe('PR97 CB/hydrant scope in transcript assembly', () => {
+  it('129 shape: plain CB1-40 enumeration counts only invert/grate-context labels', () => {
+    const enumeration = Array.from({ length: 40 }, (_, i) => [`CB ${i + 1}`]);
+    const context = [1, 2, 4, 5, 6].map((n) => [`CB ${n}`, '600x600mm', 'T/G 259.00', 'NW 256.55']);
+    const facts = assembleTranscriptTakeoff([
+      { tile: 11, blocks: enumeration },
+      { tile: 22, blocks: [...context, ['DCB 3', '600x1450mm', 'T/G 259.04', 'W 257.57']] },
+    ], 'T');
+    const byType = Object.fromEntries(facts.catchbasins.map((g) => [g.type, g.quantity]));
+    expect(byType.SINGLE_CB).toBe(5);
+    expect(byType.DOUBLE_CB).toBe(1);
+    expect(facts.warnings.some((w) => /plain enumeration/.test(w))).toBe(true);
+    expect(facts.withheld?.some((w) => w.entity === 'SINGLE_CB' && w.field === 'scope')).toBe(true);
+  });
+
+  it('094 shape: EX-hash schedule excluded, plan labels kept; PROP hash survives', () => {
+    const exHash = [1, 2, 3, 4, 5].map((n) => [`EX. CB#${n}`, 'T/G 264.03', 'E 262.60 (250mmØ)']);
+    const bareHash = [1, 2, 3, 4, 5, 6].map((n) => [`CB#${n}`]);
+    const facts = assembleTranscriptTakeoff([
+      { tile: 1, blocks: [['CB 1', 'T/G 264.42'], ['CB 2', 'T/G 264.19'], ['CB 3A', 'T/G 264.24'], ['PROP. CB#7', 'TOP 264.00', 'W INV. 262.00']] },
+      { tile: 2, blocks: bareHash },
+      { tile: 3, blocks: exHash },
+    ], 'T');
+    const single = facts.catchbasins.find((g) => g.type === 'SINGLE_CB');
+    expect(single?.quantity).toBe(4); // CB 1, CB 2, CB 3A, PROP CB#7
+  });
+
+  it('hydrant EX/REMOVE-only evidence counts no hydrant and records scope item', () => {
+    const facts = assembleTranscriptTakeoff([
+      { tile: 1, blocks: [['EX. HYDRANT'], ['200mmØ PVC WATERMAIN']] },
+    ], 'T');
+    expect(facts.watermainSpecials.some((s) => /HYDRANT/.test(s.specialName))).toBe(false);
+    expect(facts.withheld?.some((w) => w.entity === 'HYDRANT ASSEMBLY' && w.field === 'scope')).toBe(true);
+  });
+
+  it('proposed hydrant evidence counts the hydrant, no scope item', () => {
+    const facts = assembleTranscriptTakeoff([
+      { tile: 1, blocks: [['PR FIRE HYDRANT'], ['EX. HYDRANT']] },
+    ], 'T');
+    expect(facts.watermainSpecials).toContainEqual({ specialName: 'HYDRANT ASSEMBLY', quantity: 1 });
+    expect(facts.withheld?.some((w) => w.entity === 'HYDRANT ASSEMBLY')).toBe(false);
+  });
+});

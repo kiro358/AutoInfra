@@ -804,3 +804,17 @@ describe('PR94 error cascade', () => {
     ]);
   });
 });
+
+describe('PR97 CB same-type group overwrite guard', () => {
+  it('sums same-type CB groups into the single template row instead of last-win', async () => {
+    const { wb } = await build(facts({
+      catchbasins: [
+        { type: 'SINGLE_CB', quantity: 5, wallThickness: 4, depth: 2.2 },
+        { type: 'SINGLE_CB', quantity: 1, wallThickness: 4, depth: 2.2 },
+        { type: 'DOUBLE_CB', quantity: 2, wallThickness: 4, depth: 2.2 },
+      ] as never,
+    }));
+    expect(val(wb, 'MANHOLES (1)', 'C53')).toBe(6);
+    expect(val(wb, 'MANHOLES (1)', 'C54')).toBe(2);
+  });
+});

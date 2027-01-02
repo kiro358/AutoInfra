@@ -18,6 +18,9 @@ import { reconcileTakeoff } from './reconcile';
 import { withConfidence } from './confidence';
 import { appendPhysicsWarnings } from './physics-checks';
 import { normalizeLabel } from './compare-facts';
+import {
+  analyzeCbScope, cbOccurrenceForm, classifyHydrantEvidence, CbOccurrence,
+} from './dedupe-scope';
 import { detectTables, tableToSewers } from './schedule-table';
 import { deriveWmLengths, applyWmGeometry, WM_GEOMETRY_ID, type ReferenceRun, type WmRoute, type GeoPoint } from './wm-geometry';
 import { TakeoffFacts, StructureFact, SewerFact, WatermainFact, CatchbasinGroupFact, FactSource, SpecialistFiring, WithheldItem } from './types';
@@ -157,6 +160,11 @@ export function assembleTextTakeoff(
   const withheld: WithheldItem[] = [];
   const catchbasinLabels = new Map<CatchbasinGroupFact['type'], Set<string>>();
   const catchbasinSource = new Map<CatchbasinGroupFact['type'], FactSource>();
+  // PR97 CB scope occurrences (plain enumeration / EX-hash schedule) and
+  // hydrant evidence lines, collected across pages for the scope pass
+  // after assembly. Existing CB labels are evidence, never counted.
+  const cbOccurrences: CbOccurrence[] = [];
+  const hydrantLines: string[] = [];
   const sewers: SewerFact[] = [];
   const watermain: WatermainFact[] = [];
   const wmSpecials = new Map<string, number>();
@@ -189,6 +197,7 @@ export function assembleTextTakeoff(
     const elevations: { type: 'TG' | 'INV'; value: number; x: number; y: number }[] = [];
 
     for (const line of lines) {
+      if (/HYDRANT/i.test(line.text)) hydrantLines.push(line.text);
       const sp = parseWatermainSpecial(line.text);
       if (sp) {
         const map = sp.kind === 'valve' ? wmValves : wmSpecials;
@@ -243,6 +252,18 @@ export function assembleTextTakeoff(
       }
       const structure = parseStructureLabel(line.text);
       if (structure) {
+        if (structure.existing) {
+          const cbType = cbKindType(structure.kind);
+          if (cbType) {
+            const key = normalizeLabel(structure.label);
+            const num = /(\d+)[A-Z]*$/.exec(key);
+            cbOccurrences.push({
+              type: cbType, key, num: num ? parseInt(num[1], 10) : null,
+              form: cbOccurrenceForm(line.text).form, status: 'existing',
+              context: false, cluster: `page ${page.page}`,
+            });
+          }
+        }
         if (!structure.existing) {
           liveStructures.push({ parsed: structure, x: line.x, y: line.y, topElevation: null, inverts: [], evidence: line.text });
           // PR25: component structures named in the host's callout parentheses
@@ -313,6 +334,13 @@ export function assembleTextTakeoff(
     for (const s of liveStructures) {
       const cbType = cbKindType(s.parsed.kind);
       if (cbType) {
+        const key = normalizeLabel(s.parsed.label);
+        const num = /(\d+)[A-Z]*$/.exec(key);
+        const { form, status } = cbOccurrenceForm(s.evidence);
+        cbOccurrences.push({
+          type: cbType, key, num: num ? parseInt(num[1], 10) : null, form, status,
+          context: s.inverts.length > 0, cluster: `page ${page.page}`,
+        });
         const labels = catchbasinLabels.get(cbType) ?? new Set<string>();
         labels.add(normalizeLabel(s.parsed.label));
         catchbasinLabels.set(cbType, labels);
@@ -371,7 +399,38 @@ export function assembleTextTakeoff(
     }
   }
 
-  const catchbasins: CatchbasinGroupFact[] = Array.from(catchbasinLabels.entries()).map(([type, labels]) => ({
+  // PR97 CB scope (129 plain enumeration / 094 EX-hash schedule) and
+  // hydrant existing/removal-only evidence, under the S7 scope guard.
+  if (!isSpecialistDisabled('S7-enumeration-scope')) {
+    const cbScope = analyzeCbScope(cbOccurrences);
+    for (const [type, excluded] of cbScope.excluded) {
+      const labels = catchbasinLabels.get(type);
+      if (labels) for (const k of excluded) labels.delete(k);
+    }
+    for (const reason of cbScope.reasons) {
+      warnings.push(`Scope: ${reason} (PR97). If this contract covers the excluded catchbasins, count them manually.`);
+    }
+    for (const [type, cap] of cbScope.caps) {
+      withheld.push({
+        entity: type, field: 'scope', kind: 'withheld',
+        question: `Catchbasin count for ${type} capped at the ${cap} label(s) carrying invert context or a proposed status; the remaining labels arrive only as a site-wide enumeration or existing-condition schedule (PR97). Confirm the catchbasin scope.`,
+        defaultApplied: { value: cap, source: 'PR97 CB enumeration/EX-hash context count' },
+      });
+    }
+    if (classifyHydrantEvidence(hydrantLines) === 'existing-only') {
+      wmSpecials.delete('HYDRANT ASSEMBLY');
+      withheld.push({
+        entity: 'HYDRANT ASSEMBLY', field: 'scope', kind: 'withheld',
+        question: 'Every hydrant mention in the text layer is existing/removal only, with no proposed hydrant (PR97) — no hydrant assembly counted. If a new hydrant is in scope, add it manually.',
+        defaultApplied: { value: 0, source: 'PR97 hydrant existing/removal-only evidence' },
+      });
+      warnings.push('Scope: hydrant evidence is existing/removal only — no hydrant assembly counted (PR97).');
+    }
+  }
+
+  const catchbasins: CatchbasinGroupFact[] = Array.from(catchbasinLabels.entries())
+    .filter(([, labels]) => labels.size > 0)
+    .map(([type, labels]) => ({
     type, quantity: labels.size, wallThickness: null, depth: null,
     source: catchbasinSource.get(type),
   }));

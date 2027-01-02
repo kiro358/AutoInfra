@@ -9,6 +9,10 @@ import { TakeoffFacts, StructureFact, SewerFact, WatermainFact, WithheldItem } f
 import { normalizeLabel, runSignature, stripSystemPrefix } from './compare-facts';
 import { isSpecialistDisabled } from './specialists';
 import { mergeCatchbasinGroups } from './extraction';
+import {
+  mergeFingerprintSuffixDuplicates, mergePrefixVariantEnumeration,
+  mergeIdenticalRows, dropImpossibleDiaRows,
+} from './dedupe-scope';
 
 const nonNullCount = (o: object) => Object.values(o).filter((v) => v !== null && v !== '').length;
 
@@ -880,7 +884,13 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
   // the one field-bearing form of their base — see collapseEmptySuffixReads for
   // why this can only fire when there is exactly one.
   const suffixCollapse = collapseEmptySuffixReads(groupedStructures);
-  const structures = suffixCollapse.structures;
+  // PR97 dedupe/scope: fingerprint+suffix duplicates (132 MH101-2400M
+  // re-reads; twin guard MH101C/MH102C) and prefix-variant enumeration
+  // rows (056 rim-only MH 3C beside priced SAN MH 3C; both-priced 146
+  // twins survive). See dedupe-scope.ts for the exactness basis.
+  const fingerprintMerge = mergeFingerprintSuffixDuplicates(suffixCollapse.structures);
+  const prefixMerge = mergePrefixVariantEnumeration(fingerprintMerge.structures);
+  const structures = prefixMerge.structures;
 
   // 2. sewers: multi-tile sewer run stitching & endpoint-aware consolidation
   // PR27: measured runs are recorded in whole metres (see the field-
@@ -972,6 +982,22 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
         `${suffixCollapse.collapsed.slice(0, 8).join(' | ')}${suffixCollapse.collapsed.length > 8 ? ' | …' : ''}`
     );
   }
+  if (fingerprintMerge.merged.length > 0) {
+    recordDecision({ kind: 'drop', reason: 'fingerprint-suffix-duplicate', detail: 'Merged structure re-reads with identical fingerprint and digit/diameter-suffix label into their base structure (PR97)', count: fingerprintMerge.merged.length, labels: fingerprintMerge.merged.slice(0, 20) });
+    warnings.push(
+      `Merged ${fingerprintMerge.merged.length} structure duplicate(s) with identical rim/invert/diameter ` +
+        `fingerprint and a digit/diameter-suffix label into their base structure (PR97): ` +
+        `${fingerprintMerge.merged.slice(0, 8).join(' | ')}${fingerprintMerge.merged.length > 8 ? ' | …' : ''}`
+    );
+  }
+  if (prefixMerge.merged.length > 0) {
+    recordDecision({ kind: 'drop', reason: 'prefix-variant-enumeration', detail: 'Merged enumeration-only prefix-variant structure rows into the priced form (PR97)', count: prefixMerge.merged.length, labels: prefixMerge.merged.slice(0, 20) });
+    warnings.push(
+      `Merged ${prefixMerge.merged.length} enumeration-only prefix-variant structure row(s) ` +
+        `(no invert/depth/diameter) into the priced form of the same structure (PR97): ` +
+        `${prefixMerge.merged.slice(0, 8).join(' | ')}${prefixMerge.merged.length > 8 ? ' | …' : ''}`
+    );
+  }
   if (nonStruct.dropped.length > 0) {
     recordDecision({ kind: 'drop', reason: 'non-structure-feature', detail: 'Dropped structures that are civil site features/headings', count: nonStruct.dropped.length, labels: nonStruct.dropped.slice(0, 20) });
     warnings.push(
@@ -1024,8 +1050,80 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
   const withheld = [...(facts.withheld ?? [])];
   const derivedStructures = deriveStructureDepths(headwall.structures, withheld);
 
+  // PR97 CB scope cap: an assembler that saw a plain enumeration (129)
+  // or EX-hash schedule (094) records the surviving context-label count
+  // as a withheld scope item; a group another path counted from the
+  // enumeration/schedule is capped to it here, where paths merge
+  // (mergeCatchbasinGroups' max would otherwise keep the leak).
+  const cbCaps = new Map<string, number>();
+  for (const w of facts.withheld ?? []) {
+    if (w.field !== 'scope') continue;
+    const cap = w.defaultApplied?.value;
+    if (typeof cap === 'number' && /^(SINGLE|DOUBLE|DITCH_INLET|DOUBLE_DITCH_INLET)_CB$/.test(w.entity)) {
+      cbCaps.set(w.entity, Math.min(cbCaps.get(w.entity) ?? Infinity, cap));
+    }
+  }
+  const cappedCatchbasins = cb.catchbasins.flatMap((g) => {
+    const cap = cbCaps.get(g.type);
+    if (cap === undefined || g.quantity <= cap) return [g];
+    recordDecision({ kind: 'clamp', reason: 'cb-enumeration-scope-cap', detail: `Capped catchbasin group ${g.type} qty ${g.quantity} -> ${cap} (PR97 enumeration/EX-hash scope)`, count: 1, labels: [g.type] });
+    warnings.push(
+      `Scope: catchbasin group ${g.type} qty ${g.quantity} capped to ${cap} — the excess labels arrive ` +
+        `only as a site-wide enumeration or existing-condition schedule, not as servicing callouts (PR97). ` +
+        `If this contract covers them, count them from the schedule manually.`
+    );
+    return cap > 0 ? [{ ...g, quantity: cap }] : [];
+  });
+
+  // PR97 identical-row merge + impossible-diameter validation, and the
+  // hydrant existing/removal-only kill: an assembler whose hydrant
+  // evidence is EX/REMOVE-only records a withheld scope item; a hydrant
+  // another path invented from that evidence dies here (city-duplicate
+  // precedent). No-evidence hydrants carry no such item and survive.
+  // Specials only: valve rows are counts by size that routes may split
+  // (154 truth 150mm x2 arrives as two qty-1 rows), so valves keep the
+  // summing convention; identical SPECIAL rows are the audit-proven
+  // cross-route duplicate (063 hydrant, 154 tees).
+  const identicalSpecials = mergeIdenticalRows(facts.watermainSpecials ?? [], (r) => r.specialName);
+  const diaSpecials = dropImpossibleDiaRows(identicalSpecials.rows, (r) => r.specialName);
+  const diaValves = dropImpossibleDiaRows(facts.watermainValves ?? [], (r) => r.valveSize);
+  const hydrantExistingOnly = (facts.withheld ?? []).some(
+    (w) => w.field === 'scope' && w.entity === 'HYDRANT ASSEMBLY',
+  );
+  const hydrantDropped = hydrantExistingOnly
+    ? diaSpecials.rows.filter((r) => /HYDRANT/i.test(r.specialName) && !/LEAD/i.test(r.specialName))
+    : [];
+  const scopedSpecials = hydrantExistingOnly
+    ? diaSpecials.rows.filter((r) => !(/HYDRANT/i.test(r.specialName) && !/LEAD/i.test(r.specialName)))
+    : diaSpecials.rows;
+  if (identicalSpecials.merged.length > 0) {
+    const merged = identicalSpecials.merged;
+    recordDecision({ kind: 'merge', reason: 'identical-special-row', detail: 'Merged identical watermain special/valve rows across routes to max quantity (PR97)', count: merged.length, labels: merged.slice(0, 20) });
+    warnings.push(
+      `Merged ${merged.length} identical watermain special row(s) arriving via different routes ` +
+        `to max quantity (PR97): ${merged.join(' | ')}.`
+    );
+  }
+  if (diaSpecials.dropped.length + diaValves.dropped.length > 0) {
+    const dropped = [...diaSpecials.dropped, ...diaValves.dropped];
+    recordDecision({ kind: 'drop', reason: 'impossible-diameter', detail: 'Dropped watermain specials/valves with impossible (<50mm) diameter (PR97)', count: dropped.length, labels: dropped.slice(0, 20) });
+    warnings.push(
+      `Dropped ${dropped.length} watermain special/valve item(s) with an impossible diameter under 50mm ` +
+        `(a bend angle read as a diameter, PR97): ${dropped.join(' | ')}. Verify the fitting against the drawing.`
+    );
+  }
+  if (hydrantDropped.length > 0) {
+    recordDecision({ kind: 'drop', reason: 'hydrant-existing-only-evidence', detail: 'Dropped hydrant assemblies whose only evidence is existing/removal (PR97)', count: hydrantDropped.length, labels: hydrantDropped.map((r) => r.specialName) });
+    warnings.push(
+      `Scope: dropped ${hydrantDropped.reduce((a, r) => a + r.quantity, 0)} hydrant assembl` +
+        `${hydrantDropped.reduce((a, r) => a + r.quantity, 0) === 1 ? 'y' : 'ies'} — every hydrant mention ` +
+        `in the evidence is existing/removal only, with no proposed hydrant (PR97). ` +
+        `If a new hydrant is in scope, add it manually.`
+    );
+  }
+
   // PR80: WM specials/valves evidence gate (see gateWatermainSpecials).
-  const wmGate = gateWatermainSpecials({ watermain, watermainSpecials: facts.watermainSpecials ?? [], watermainValves: facts.watermainValves ?? [] });
+  const wmGate = gateWatermainSpecials({ watermain, watermainSpecials: scopedSpecials, watermainValves: diaValves.rows });
   if (wmGate.dropped.length > 0) {
     recordDecision({ kind: 'drop', reason: 'wm-special-no-matching-main', detail: 'Dropped watermain specials/valves whose diameter matches no formed watermain diameter', count: wmGate.dropped.length, labels: wmGate.dropped.slice(0, 20) });
     warnings.push(
@@ -1041,7 +1139,7 @@ export function reconcileTakeoff(facts: TakeoffFacts): TakeoffFacts {
     watermainSpecials: wmGate.specials,
     watermainValves: wmGate.valves,
     // 3. catchbasins: merge duplicate label groups by type (see mergeCatchbasinGroups)
-    catchbasins: cb.catchbasins,
+    catchbasins: cappedCatchbasins,
     watermain,
     warnings,
     ...(withheld.length > (facts.withheld?.length ?? 0) ? { withheld } : {}),

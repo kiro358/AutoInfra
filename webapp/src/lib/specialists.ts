@@ -42,6 +42,11 @@
  * PR70 added S11-chamber-ogs (Stage 1 forming): labelled chamber/OGS
  * systems become blank-price structure rows with an explicit supplier-
  * price question (pr67 census: 11/26 projects, median ~21% of SALE$).
+ *
+ * PR94 added low-yield-dual-read, a third routing fallback beside the
+ * zero-yield / zero-run-yield pair: a texty page whose solo yield is
+ * near-zero despite a dense text layer (notes/prose over boxed
+ * callouts the layer does not carry) is also vision-transcribed.
  */
 
 export type SpecialistId =
@@ -51,6 +56,7 @@ export type SpecialistId =
   | 'S10-value-first'
   | 'image-only-locator'
   | 'dual-read-trigger'
+  | 'low-yield-dual-read'
   | 'S2-wm-table-miner'
   | 'S4-col-frag'
   | 'dense-raster-tiling'
@@ -164,6 +170,19 @@ export const SPECIALIST_REGISTRY: SpecialistEntry[] = [
       'callout-keyword hits, and >= 10,000 measured vector path operators. All three signals ' +
       'at routing time; without an injected drawn-content measurer the trigger cannot fire.',
     killSwitchEnv: 'DISABLE_DUAL_READ_TRIGGER',
+    killSwitchKind: 'disable-when-set',
+  },
+  {
+    id: 'low-yield-dual-read',
+    name: 'Low-yield texty-page dual-read (PR94 empty-audit fix 2)',
+    families: ['partial-layer', 'notes-over-callouts'],
+    origin: 'PR 94 — assembleHybridTakeoff fallback loop in extraction.ts; empty-audit 075 (texty p1/p2 yielded 2/3 entities, 1 run each, over ~8k text chars while the boxed callouts never entered the layer)',
+    detector:
+      'A texty page the zero-yield and zero-run-yield fallbacks leave text-only whose solo ' +
+      'yield is <= 3 entities with <= 1 pipe run while its text layer carries >= 3,000 ' +
+      'characters. Healthy texty pages yield 10-45; dev-corpus firing set ~6 pages / 5 ' +
+      'projects. Fired pages are also vision-transcribed, text facts kept, text wins the merge.',
+    killSwitchEnv: 'DISABLE_LOW_YIELD_DUAL_READ',
     killSwitchKind: 'disable-when-set',
   },
   {

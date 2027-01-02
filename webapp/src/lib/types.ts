@@ -406,6 +406,12 @@ export interface PageDiagnostics {
    *  was ALSO vision-transcribed with its text facts kept (the PR24
    *  zero-run-yield fallback; route 'vision', text+vision in effect). */
   zeroRunYieldFallback?: boolean;
+  /** A texty page whose solo yield is near-zero (≤3 entities, ≤1 pipe
+   *  run) despite a dense text layer (≥3,000 chars — notes/prose over
+   *  callouts the layer does not carry) and was ALSO vision-transcribed
+   *  with its text facts kept (the PR94 low-yield dual-read; route
+   *  'vision', text+vision in effect). */
+  lowYieldFallback?: boolean;
   /** A texty page that yielded entities WITH pipe runs but whose text
    *  layer provably carries only part of the annotation set (zero
    *  elevation items at full callout density over a dense vector drawing)
@@ -715,12 +721,15 @@ export interface WorkbookTotals {
   sections: { label: string; total: number }[];
   /** Markup not already inside section totals (LONG template); 0 on SHORT. */
   markup: number;
-  /** Chamber/OGS rows with no price (supplier quote needed). */
+  /** PR94: written rows left blank-price (chamber/OGS supplier quote,
+   *  no-depth structures, blank-length runs, …) — excluded from the
+   *  section totals, which sum priced rows only. */
   blankPriceCount: number;
   /** JF/valve/BFP rows priced as regular manholes (confirm supplier price). */
   proxyPricedCount: number;
-  /** PR89: families whose SUMMARY total evaluated to an error/missing —
-   * grandTotal is then the sum of the priced sections only (partial). */
+  /** PR89/PR94: families whose section total is PARTIAL — priced rows
+   *  only, with blank-price/error-isolated rows excluded (or an errored
+   *  SUMMARY section). A zero-total section is complete, not partial. */
   incompleteSections?: string[];
 }
 

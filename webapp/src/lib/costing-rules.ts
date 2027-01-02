@@ -256,7 +256,19 @@ export function priceTakeoff(
     // the diameter is in it, and recorded either way it resolves — a derived
     // value with its census agreement, or a withheld question when the
     // diameter is outside the calibrated table.
+    // PR94: a stated class outside the template's 1.x/2.x factor range is
+    // a misparse (baseline: SDR35/28/65/18 read as the class on 95 runs),
+    // not a class — treat it as unstated so the census derivation below
+    // prices the run, and record the substitution on the AUDIT sheet.
     let typeClass = s.typeClass;
+    if (typeClass != null && !(typeClass >= 1 && typeClass < 3)) {
+      withheld.push({
+        entity: s.runLabel || `Sewer run ${i + 1}`, field: 'typeClass', kind: 'defaulted',
+        question: `Pipe class factor read as ${typeClass}, which is outside the template's 1.x/2.x class range (likely an SDR rating misread as the class) — re-derived from the diameter convention instead. Confirm the class.`,
+        defaultApplied: null,
+      });
+      typeClass = null;
+    }
     if (typeClass == null && !s.isLineItem && s.pipeDiameter != null) {
       const entry = TYPECLASS_BY_DIAMETER[s.pipeDiameter];
       const entity = s.runLabel || `Sewer run ${i + 1}`;
@@ -281,7 +293,10 @@ export function priceTakeoff(
     }
     // PR85 depth: stated wins; else derive from endpoint structures;
     // else the flagged 1.5m fallback. Provenance recorded per run.
-    let depth = s.depth;
+    // PR94: a non-positive stated depth cannot price (dig-rate HLOOKUP
+    // floor is 1.0m; 0/negative errors the row) — treat as unstated so
+    // endpoint derivation / the flagged 1.5m fallback applies.
+    let depth = s.depth != null && s.depth > 0 ? s.depth : null;
     if (depth == null && !s.isLineItem) {
       const derived = deriveRunDepth(s.runLabel, facts.structures);
       const entity = displayLabel(s.runLabel) || `Sewer run ${i + 1}`;

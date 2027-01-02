@@ -733,6 +733,31 @@ describe('parseElevation — top of grate equations', () => {
   });
 });
 
+describe('parseElevation — status prefix / ± / slash direction / -TOP (PR94)', () => {
+  // Verbatim from the PR94 empty-audit debug warnings (179/066 field loss):
+  // each of these lines was dropped whole by the pre-PR94 grammar.
+  it('parses the audit verbatim cases', () => {
+    expect(parseElevation('New W INV=281.50')).toEqual({ type: 'INV', direction: 'W', value: 281.5 });
+    expect(parseElevation('Ex.SW INV=±281.20')).toEqual({ type: 'INV', direction: 'SW', value: 281.2 });
+    expect(parseElevation('N/S INV=±281.22')).toEqual({ type: 'INV', direction: 'N/S', value: 281.22 });
+    expect(parseElevation('-TOP=282.95')).toEqual({ type: 'TG', direction: null, value: 282.95 });
+    expect(parseElevation('EX. N INV=189.31±')).toEqual({ type: 'INV', direction: 'N', value: 189.31 });
+  });
+
+  it('parses the other status spellings', () => {
+    expect(parseElevation('EXISTING N INV=189.31')).toEqual({ type: 'INV', direction: 'N', value: 189.31 });
+    expect(parseElevation('RETAIN TOP=260.15')).toEqual({ type: 'TG', direction: null, value: 260.15 });
+    expect(parseElevation('PROP. INV=100.00')).toEqual({ type: 'INV', direction: null, value: 100 });
+    expect(parseElevation('NEW INV=±100.00')).toEqual({ type: 'INV', direction: null, value: 100 });
+  });
+
+  it('whole-line anchor still keeps status-prefixed notes prose out', () => {
+    expect(parseElevation('NEW TOP OF PIPE TO BE 250.00 MIN')).toBeNull();
+    expect(parseElevation('EXISTING INV TO BE CONFIRMED 189.31')).toBeNull();
+    expect(parseElevation('RETAINING WALL INV=189.31')).toBeNull();
+  });
+});
+
 describe('parseWatermainCallout — mainlines, services and leads', () => {
   it('parses the plain mainline forms', () => {
     expect(parseWatermainCallout('150mm PVC WM')).toEqual({

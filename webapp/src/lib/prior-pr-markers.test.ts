@@ -45,6 +45,12 @@ const MARKERS: Array<[string, string, string]> = [
   ['lib/wm-geometry.ts', 'branchTruncatedM', 'PR92 branch-service tee truncation'],
   ['lib/wm-edge.ts', 'junctionOnly', 'PR93 tee junction snap'],
   ['lib/wm-edge.ts', 'anchor pruning (overshoot guard)', 'PR93 interior anchor pruning'],
+  ['lib/spreadsheet.ts', 'PR94 manhole/section error cascade', 'PR94 manhole/section error cascade fix'],
+  ['lib/spreadsheet.ts', 'isolateFormulaErrors', 'PR94 IFERROR section-total isolation'],
+  ['lib/formula-evaluator.ts', 'iferrorCells', 'PR94 loud IFERROR catch recording'],
+  ['lib/extraction.ts', 'DISABLE_LOW_YIELD_DUAL_READ', 'PR94 low-yield dual-read kill switch'],
+  ['lib/specialists.ts', 'low-yield-dual-read', 'PR94 low-yield dual-read in registry'],
+  ['lib/callout-parser.ts', 'ELEV_STATUS', 'PR94 elevation status-prefix grammar'],
 ];
 
 describe('prior-PR markers survive rebases', () => {

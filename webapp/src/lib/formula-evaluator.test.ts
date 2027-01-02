@@ -56,9 +56,23 @@ describe('formula evaluator (PR74 cached values)', () => {
     const stats = recalculateWorkbook(wb);
     expect(cached(wb, 'A1', 'SUMMARY OF ESTIMATE')).toBe(17);
     expect(cached(wb, 'A2', 'SUMMARY OF ESTIMATE')).toBeCloseTo(6.14);
-    expect(cached(wb, 'A3', 'SUMMARY OF ESTIMATE')).toEqual({ error: '#N/A' });
+    // PR94: an error formula caches 0 (ExcelJS drops the falsy result),
+    // never an error value — and is named in stats, not silent.
+    expect(cached(wb, 'A3', 'SUMMARY OF ESTIMATE')).toBeUndefined();
     expect(cached(wb, 'A4', 'SUMMARY OF ESTIMATE')).toBe(42);
     expect(stats.errors).toBe(1);
+    expect(stats.errorCells).toEqual(['SUMMARY OF ESTIMATE!A3 (#N/A)']);
+  });
+
+  it('PR94: IFERROR catches are recorded per cell, never silent', () => {
+    const wb = wbWith({
+      A1: { formula: 'IFERROR(NA(),0)' },
+      A2: { formula: 'IFERROR(1/0,0)' },
+      A3: { formula: 'IFERROR(2+2,0)' },
+    });
+    const stats = recalculateWorkbook(wb);
+    expect(stats.errors).toBe(0);
+    expect(stats.iferrorCells.sort()).toEqual(['S!A1 (#N/A)', 'S!A2 (#DIV/0!)']);
   });
 
   it('translateFormula respects $ anchors', () => {

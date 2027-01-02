@@ -6,7 +6,7 @@ import { standardFeeKind } from './costing-rules';
 import { classifySystems, groupBySystem, SystemClassification } from './system-classification';
 import { endpointTokens } from './run-depth';
 import { chamberPriceFlags, isManholeProxyChamber } from './chamber-ogs';
-import { recalculateWorkbook } from './formula-evaluator';
+import { recalculateWorkbook, translateFormula } from './formula-evaluator';
 
 import fs from 'fs';
 
@@ -16,6 +16,33 @@ if (!fs.existsSync(TEMPLATES_DIR)) {
   if (!fs.existsSync(TEMPLATES_DIR)) {
     TEMPLATES_DIR = path.join(process.cwd(), 'empty_templates');
   }
+}
+
+/**
+ * PR94 manhole/section error cascade. Baseline (46 dev jobs): 18 jobs
+ * flagged incompleteSections — but only 8 had a real SUMMARY #N/A
+ * (one shallow/zero-depth manhole row poisoning MANHOLES totals);
+ * the other 10 were zero-total sections misread as missing (below),
+ * and every delivered workbook carried 43–182 error cached values
+ * (blank sewer-row pipe-price lookups + manhole price-table #N/A
+ * sentinels). The fix is layered, in populateTemplate order:
+ *   1. Input flooring/clamping at fill time (this file): a written
+ *      row either prices, or is explicit blank-price with a reason
+ *      recorded here — never an error that cascades into totals.
+ *   2. Template sentinel repair + IFERROR isolation of data/total
+ *      formulas, so section totals sum priced rows only even if an
+ *      unforeseen input still misses a lookup.
+ *   3. Evaluator caches 0 (never an error value) and records every
+ *      error/IFERROR catch; written-row catches flag PARTIAL loudly
+ *      in warnings, the AUDIT sheet, and totals.incompleteSections.
+ */
+export interface PricingAdjustments {
+  /** Written rows deliberately left unpriced (or partly unpriced). */
+  blankPrice: { section: string; label: string; reason: string }[];
+  /** Inputs floored/clamped to a template lookup minimum to price. */
+  floored: string[];
+  /** Written-row formula errors isolated to 0 by IFERROR/evaluator. */
+  errorIsolated: { section: string; label: string; cells: string[] }[];
 }
 
 export interface PopulateReport {
@@ -42,9 +69,22 @@ export function parseSummaryTotals(
   const labelCol = templateType === 'SHORT' ? 3 : 4;
   const totalCol = templateType === 'SHORT' ? 13 : 17;
   const num = (row: number, col: number): number | undefined => {
-    const v = summary.getCell(row, col).value as { result?: unknown } | number | null;
-    const n = typeof v === 'number' ? v : v && typeof v === 'object' ? v.result : undefined;
-    return typeof n === 'number' && Number.isFinite(n) ? n : undefined;
+    const v = summary.getCell(row, col).value as
+      | { formula?: string; result?: unknown }
+      | number
+      | null;
+    if (typeof v === 'number') return Number.isFinite(v) ? v : undefined;
+    if (!v || typeof v !== 'object') return undefined;
+    if (typeof v.result === 'number') return Number.isFinite(v.result) ? v.result : undefined;
+    // PR94: ExcelJS drops a cached result of 0 (falsy) from the cell
+    // model, so a legitimately zero section — an unused LONG sheet
+    // (SEWER (4) / MANHOLES (3) / WATERMAIN (2)) or an empty SHORT
+    // section — read back as "missing" and flagged incomplete. That
+    // false PARTIAL hit all 10 LONG baseline jobs and 5 SHORT ones.
+    // A formula cell with no result and no error object is a zero;
+    // only an explicit error result (or a blank cell) is incomplete.
+    if (v.result === undefined && typeof v.formula === 'string') return 0;
+    return undefined;
   };
   const families = new Map<string, number>();
   const incomplete = new Set<string>();
@@ -134,10 +174,19 @@ export async function populateTemplate(
   const summary = workbook.getWorksheet('SUMMARY OF ESTIMATE');
   if (summary) forceSetCellValue(summary, 'J19', 0.1);
 
-  fillManholes(workbook, extraction, params, layout, classification);
-  fillSewers(workbook, extraction, params, layout, classification);
-  fillWatermain(workbook, extraction, params, layout);
-  addAuditSheet(workbook, extraction, { unspecifiedStructures, unspecifiedRuns });
+  const adjustments: PricingAdjustments = { blankPrice: [], floored: [], errorIsolated: [] };
+  fillManholes(workbook, extraction, params, layout, classification, adjustments);
+  fillSewers(workbook, extraction, params, layout, classification, adjustments);
+  fillWatermain(workbook, extraction, params, layout, adjustments);
+
+  // PR94 layers 2–3: repair the manhole price-table #N/A sentinels,
+  // isolate data/total formulas with IFERROR(...,0) so one bad row
+  // can never poison a section total, then recalculate. The
+  // evaluator caches 0 for any residual error and records every
+  // error/IFERROR catch; written-row catches are classified below
+  // and flagged PARTIAL — isolation is never silent.
+  repairLookupSentinels(workbook, adjustments);
+  isolateFormulaErrors(workbook);
 
   // PR74 money fix 1: write TRUE cached values. fullCalcOnLoad alone
   // left preview/Google/LibreOffice-default views showing the
@@ -145,17 +194,22 @@ export async function populateTemplate(
   // every formula server-side and store {formula, result}; the
   // formula stays live for Excel edits. Evaluator errors are loud.
   const recalc = recalculateWorkbook(workbook);
-  // Blank/heading template rows legitimately evaluate to #N/A in
-  // Excel too; only summary-sheet errors mean the headline total is
-  // broken — those are loud. (PR74 Keele validation: cached summary
-  // $140,076 == LibreOffice forced recalc, PR73.)
-  const summaryErrors = recalc.errorCells.filter((c) => c.startsWith('SUMMARY'));
+  const loudCells = classifyErrorCells(workbook, [...recalc.errorCells, ...recalc.iferrorCells], adjustments);
+  const summaryErrors = loudCells.filter((c) => c.startsWith('SUMMARY'));
   if (summaryErrors.length > 0) {
     extraction.warnings.push(
       `Pricing check: summary total evaluates to an Excel error (${summaryErrors.join(', ')}) — ` +
-      'the headline total is NOT reliable until the error rows are fixed.',
+      'the headline total is PARTIAL (priced rows only) until the error rows are fixed.',
     );
   }
+  if (adjustments.errorIsolated.length > 0) {
+    extraction.warnings.push(
+      `Pricing check: ${adjustments.errorIsolated.length} written row(s) evaluated to an Excel error and were isolated to $0 so section totals sum priced rows only — ` +
+      `${adjustments.errorIsolated.map((r) => `${r.section} "${r.label}" (${r.cells.join(', ')})`).join('; ')}. Price those rows by hand.`,
+    );
+  }
+
+  addAuditSheet(workbook, extraction, { unspecifiedStructures, unspecifiedRuns }, adjustments);
 
   if (report) {
     report.summaryErrors = summaryErrors;
@@ -191,8 +245,19 @@ export async function populateTemplate(
       );
       if (!report.totals) {
         extraction.warnings.push('Pricing check: workbook SUMMARY totals could not be parsed — headline total is NOT the workbook total. Check SUMMARY OF ESTIMATE for error cells.');
-      } else if (report.totals.incompleteSections?.length) {
-        extraction.warnings.push(`Pricing check: ${report.totals.incompleteSections.join(', ')} section total evaluated to an error — headline total is PARTIAL (priced sections only). Check the SEWERS/MANHOLES/WATERMAIN sheets for #N/A rows.`);
+      } else {
+        // PR94: PARTIAL means the section total sums priced rows only —
+        // blank-price rows, error-isolated rows, or an errored SUMMARY
+        // section. A zero-total section is complete, not partial.
+        const partial = new Set(report.totals.incompleteSections ?? []);
+        for (const b of adjustments.blankPrice) partial.add(b.section);
+        for (const r of adjustments.errorIsolated) partial.add(r.section);
+        report.totals.blankPriceCount = adjustments.blankPrice.length;
+        if (partial.size) report.totals.incompleteSections = [...partial];
+        else delete report.totals.incompleteSections;
+        if (partial.size) {
+          extraction.warnings.push(`Pricing check: ${[...partial].join(', ')} section total is PARTIAL — priced rows only; blank-price/error-isolated rows are excluded (see AUDIT PRICING CHECK).`);
+        }
       }
     }
   }
@@ -200,6 +265,181 @@ export async function populateTemplate(
   // Write to buffer
   const buffer = await workbook.xlsx.writeBuffer();
   return Buffer.from(buffer);
+}
+
+/**
+ * PR94 layer 2a: repair the template lookup tables' error sentinels.
+ * The manhole precast table carries literal #N/A cells at each
+ * diameter band's shallow edge (LONG D70/F70/D95/F93, SHORT D95/F93)
+ * and =NA() guards at the end of the pipe→diameter HLOOKUP tables
+ * (F66/L66). Fill-time flooring keeps written rows out of the
+ * sentinel bands; replacing each sentinel with the next row's
+ * (minimum-depth) price makes the table itself clamp instead of
+ * error if the estimator later edits a depth into the band, and the
+ * NA() guard becomes 0 = "no standard barrel" = blank-price row.
+ * Any other literal error cell in the workbook is zeroed and
+ * recorded as error-isolated — no error values are delivered.
+ */
+function repairLookupSentinels(workbook: ExcelJS.Workbook, adjustments: PricingAdjustments): void {
+  let repaired = 0;
+  workbook.eachSheet((ws) => {
+    if (ws.name.startsWith('MANHOLES')) {
+      for (const ref of ['F66', 'L66']) {
+        const cell = ws.getCell(ref);
+        const v = cell.value as { formula?: string } | null;
+        if (v && typeof v === 'object' && v.formula === 'NA()') {
+          cell.value = 0;
+          repaired++;
+        }
+      }
+    }
+    ws.eachRow({ includeEmpty: false }, (row) => {
+      row.eachCell({ includeEmpty: false }, (cell) => {
+        const v = cell.value as { error?: string } | null;
+        if (!v || typeof v !== 'object' || typeof v.error !== 'string') return;
+        // Precast-table sentinel: clamp to the next row's price in the
+        // same column (the band's minimum-depth price).
+        const below = ws.getCell(Number(cell.row) + 1, Number(cell.col)).value;
+        cell.value = typeof below === 'number' ? below : 0;
+        repaired++;
+      });
+    });
+  });
+  if (repaired > 0) {
+    adjustments.floored.push(
+      `Template lookup tables: ${repaired} #N/A sentinel cell(s) replaced with the minimum-depth price / blank-price guard so a shallow or oversize row clamps instead of erroring the section total (PR94).`
+    );
+  }
+}
+
+/**
+ * PR94 layer 2b: IFERROR isolation. Wrap every formula in the data,
+ * totals, and SUMMARY areas as IFERROR(formula,0) so a single row
+ * whose inputs still miss a lookup (blank sewer-row pipe price,
+ * unforeseen variant, estimator edit) contributes $0 to its section
+ * total instead of poisoning it — totals sum priced rows only.
+ * Lookup-table areas (MANHOLES rows>=63, SEWERS rows>=73) and header
+ * parameter rows are left untouched. Shared-formula clones are
+ * materialized first (translated from their master) so each cell
+ * carries its own wrapped formula. Catches are recorded by the
+ * evaluator and classified in classifyErrorCells — never silent.
+ */
+function isolateFormulaErrors(workbook: ExcelJS.Workbook): void {
+  const wrapRange = (name: string): [number, number] | null => {
+    if (name.startsWith('MANHOLES')) return [11, 62];
+    if (name.startsWith('SEWERS')) return [14, 72];
+    if (name.startsWith('WATERMAIN')) return [13, 90];
+    if (name.startsWith('SUMMARY')) return [1, 40];
+    return null;
+  };
+  workbook.eachSheet((ws) => {
+    const range = wrapRange(ws.name);
+    if (!range) return;
+    const [firstRow, lastRow] = range;
+    // Materialize shared-formula clones before wrapping.
+    const masters = new Map<string, string>();
+    ws.eachRow({ includeEmpty: false }, (row) => {
+      row.eachCell({ includeEmpty: false }, (cell) => {
+        const v = cell.value as { formula?: string; ref?: string } | null;
+        if (v && typeof v === 'object' && typeof v.formula === 'string' && v.ref) {
+          masters.set(cell.address, v.formula);
+        }
+      });
+    });
+    ws.eachRow({ includeEmpty: false }, (row) => {
+      if (Number(row.number) < firstRow || Number(row.number) > lastRow) return;
+      row.eachCell({ includeEmpty: false }, (cell) => {
+        const v = cell.value as { formula?: string; sharedFormula?: string } | null;
+        if (!v || typeof v !== 'object') return;
+        let formula: string | null = null;
+        if (typeof v.formula === 'string') formula = v.formula;
+        else if (typeof v.sharedFormula === 'string') {
+          const master = masters.get(v.sharedFormula);
+          const m = /^([A-Z]+)(\d+)$/.exec(v.sharedFormula);
+          if (master && m) {
+            const colOf = (addr: string) => addr.replace(/\d+/g, '');
+            const colNum = (col: string) => [...col].reduce((a, ch) => a * 26 + ch.charCodeAt(0) - 64, 0);
+            formula = translateFormula(
+              master,
+              Number(cell.row) - parseInt(m[2], 10),
+              colNum(colOf(cell.address)) - colNum(m[1])
+            );
+          }
+        }
+        if (formula && !formula.startsWith('IFERROR(')) {
+          cell.value = { formula: `IFERROR(${formula},0)` } as ExcelJS.CellFormulaValue;
+        }
+      });
+    });
+  });
+}
+
+/**
+ * PR94 layer 3: classify evaluator error / IFERROR-catch cells.
+ * Blank, heading, and fee rows legitimately miss lookups (baseline:
+ * 2,197 blank sewer-row pipe-price #N/A cells) — those are benign
+ * and already contribute $0. A catch on a written row, a totals row,
+ * or SUMMARY is loud: recorded in adjustments.errorIsolated (which
+ * flags the section PARTIAL) and returned for the warning text.
+ */
+function classifyErrorCells(
+  workbook: ExcelJS.Workbook,
+  cells: string[],
+  adjustments: PricingAdjustments
+): string[] {
+  const loud: string[] = [];
+  const byRow = new Map<string, { section: string; label: string; cells: string[] }>();
+  const numVal = (ws: ExcelJS.Worksheet, ref: string): number => {
+    const v = ws.getCell(ref).value as { result?: unknown } | number | null;
+    const n = typeof v === 'number' ? v : v && typeof v === 'object' ? v.result : undefined;
+    return typeof n === 'number' && Number.isFinite(n) ? n : 0;
+  };
+  const labelOf = (ws: ExcelJS.Worksheet, row: number): string =>
+    String(ws.getCell(`B${row}`).value ?? '').trim();
+  for (const entry of cells) {
+    const m = /^(.+)!([A-Z]+)(\d+) \(/.exec(entry);
+    if (!m) continue;
+    const [, sheetName, , rowText] = m;
+    const row = parseInt(rowText, 10);
+    const ws = workbook.getWorksheet(sheetName);
+    if (!ws) continue;
+    let section: string | null = null;
+    let label = '';
+    let benign = false;
+    if (sheetName.startsWith('MANHOLES')) {
+      section = 'MANHOLES';
+      label = labelOf(ws, row);
+      benign = row >= 11 && row <= 46 && (!label || label === 'SANITARY' || label === 'UNSPECIFIED');
+      if (row >= 53 && row <= 56) benign = numVal(ws, `C${row}`) === 0;
+    } else if (sheetName.startsWith('SEWERS')) {
+      section = 'SEWER';
+      label = labelOf(ws, row);
+      // Blank/heading/fee rows carry no length — their pipe-price
+      // lookup miss contributes $0 and is not a pricing loss.
+      benign = row >= 14 && row <= 54 && numVal(ws, `C${row}`) === 0;
+    } else if (sheetName.startsWith('WATERMAIN')) {
+      section = 'WATERMAIN';
+      label = labelOf(ws, row);
+      benign =
+        (row >= 13 && row <= 19 && numVal(ws, `C${row}`) === 0 && numVal(ws, `D${row}`) === 0) ||
+        (row >= 24 && row <= 60 && !label);
+    } else if (sheetName.startsWith('SUMMARY')) {
+      const labelCol = String(ws.getCell(`C${row}`).value ?? '').trim() || String(ws.getCell(`D${row}`).value ?? '').trim();
+      label = labelCol;
+      benign = labelCol === '%';
+      section = /^(SEWER|MANHOLES|WATERMAIN)\b/.exec(labelCol.toUpperCase())?.[1] ?? null;
+    }
+    if (benign) continue;
+    loud.push(entry);
+    if (section) {
+      const key = `${section}|${sheetName}|${row}`;
+      const rec = byRow.get(key) ?? { section, label: label || `${sheetName} row ${row}`, cells: [] };
+      rec.cells.push(entry);
+      byRow.set(key, rec);
+    }
+  }
+  adjustments.errorIsolated.push(...byRow.values());
+  return loud;
 }
 
 /**
@@ -217,7 +457,8 @@ export async function populateTemplate(
 function addAuditSheet(
   workbook: ExcelJS.Workbook,
   extraction: ExtractionResult,
-  separation?: { unspecifiedStructures: number; unspecifiedRuns: number }
+  separation?: { unspecifiedStructures: number; unspecifiedRuns: number },
+  adjustments?: PricingAdjustments
 ): void {
   const ws = workbook.addWorksheet('AUDIT');
   ws.getColumn(1).width = 34;
@@ -315,14 +556,23 @@ function addAuditSheet(
     ws.getCell(`A${row++}`).value =
       'Totals below are calculated server-side and stored in the file (formulas stay live in Excel). Any section named below is NOT fully priced — its total understates the job until the blank prices/lengths are entered.';
     const unpriced: string[] = [];
-    const chamberRows = extraction.manholes.filter((m) => (m.structureType === 'CHAMBER' || m.structureType === 'OGS') && !isManholeProxyChamber(m.description));
-    if (chamberRows.length > 0) unpriced.push(`MANHOLES: ${chamberRows.length} chamber/OGS row(s) blank-price (supplier price required): ${chamberRows.map((m) => m.description).join(', ')}`);
+    // PR94: blank-price rows recorded at fill time (chamber/OGS, no-depth
+    // structures, blank-length runs, …), grouped by section + reason.
+    // Section totals sum priced rows only; these rows are excluded and
+    // the section is flagged PARTIAL in the headline totals.
+    const blankGroups = new Map<string, string[]>();
+    for (const b of adjustments?.blankPrice ?? []) {
+      const key = `${b.section}: ${b.reason}`;
+      blankGroups.set(key, [...(blankGroups.get(key) ?? []), b.label]);
+    }
+    for (const [key, labels] of blankGroups) {
+      unpriced.push(`${key} — ${labels.length} row(s) blank-price, excluded from the section total: ${labels.join(', ')}`);
+    }
+    for (const r of adjustments?.errorIsolated ?? []) {
+      unpriced.push(`${r.section}: "${r.label}" evaluated to an Excel error (${r.cells.join(', ')}) — isolated to $0, excluded from the section total; price it by hand`);
+    }
     const proxyRows = extraction.manholes.filter((m) => isManholeProxyChamber(m.description));
     if (proxyRows.length > 0) unpriced.push(`MANHOLES extras: ${proxyRows.length} row(s) priced as regular manholes (MANHOLE-PROXY — confirm supplier price): ${proxyRows.map((m) => m.description).join(', ')}`);
-    const noDepth = extraction.manholes.filter((m) => m.structureType !== 'CHAMBER' && m.structureType !== 'OGS' && !(m.depth != null && m.depth > 0));
-    if (noDepth.length > 0) unpriced.push(`MANHOLES: ${noDepth.length} structure(s) with no depth — precast not priced: ${noDepth.map((m) => m.description).join(', ')}`);
-    const blankWm = extraction.watermain.filter((w) => !(w.length > 0));
-    if (blankWm.length > 0) unpriced.push(`WATERMAIN: ${blankWm.length} run(s) with blank length — not priced: ${blankWm.map((w) => w.sizeAndType).join(', ')}`);
     // PR74: flag each missing fitting family separately — one captured
     // hydrant assembly must not suppress the specials warning (PR73).
     if (extraction.watermain.length > 0) {
@@ -342,6 +592,12 @@ function addAuditSheet(
     for (const u of unpriced) {
       ws.getCell(`A${row++}`).value = `⚠ NOT FULLY PRICED — ${u}`;
       extraction.warnings.push(`Pricing check: ${u}`);
+    }
+    // PR94: inputs floored/clamped to a template lookup minimum so the
+    // row prices instead of erroring the section (per-row warnings were
+    // also pushed at fill time).
+    for (const f of adjustments?.floored ?? []) {
+      ws.getCell(`A${row++}`).value = `⚠ PRICING FLOOR — ${f}`;
     }
     row++;
   }
@@ -597,12 +853,37 @@ function writePlanHeadings<T>(block: RowBlock, plan: BlockPlan<T>) {
   }
 }
 
+/** PR94: minimum M (= depth - frameCover + 0.3*pipeOut/1000 + 0.3) per
+ *  manhole diameter before the precast VLOOKUP key (diameter+M) clears
+ *  the table's literal #N/A sentinel row at each band's shallow edge.
+ *  Read off both templates' lookup tables (SHORT C69:F117, LONG
+ *  C70:F118): 1200 band keys 1200(#N/A LONG)/1201…, 1500 band
+ *  1500(#N/A)/1501.33…, 1800 band 1800(#N/A LONG)/1801.67…, 2400
+ *  band 2400(#N/A)/2402…. */
+const MH_MIN_M: Record<number, number> = { 1200: 1.0, 1500: 1.33, 1800: 1.67, 2400: 2.0 };
+
+/** Template L-column HLOOKUP (pipe-out F + type G) as a value, for
+ *  legacy rows with no costing diameter: G=1 straight table
+ *  B65:F66, otherwise angled table H65:L66. The last column of each
+ *  table is an =NA() guard (pipe too large for a standard barrel) —
+ *  that is a blank-price row here, never a cascade. */
+function mhDiameterFromPipe(pipeOut: number | null | undefined, structureType: string | null | undefined): number | null {
+  if (!pipeOut || pipeOut <= 0) return null;
+  const table: [number, number | null][] = String(structureType) === '1'
+    ? [[50, 1200], [601, 1500], [826, 1800], [1051, 2400], [1501, null]]
+    : [[50, 1200], [451, 1500], [601, 1800], [826, 2400], [1051, null]];
+  let dia: number | null = null;
+  for (const [key, value] of table) if (pipeOut >= key) dia = value;
+  return dia;
+}
+
 function fillManholes(
   workbook: ExcelJS.Workbook,
   extraction: ExtractionResult,
   params: GlobalParams,
   layout: Layout,
-  classification: SystemClassification
+  classification: SystemClassification,
+  adjustments: PricingAdjustments
 ) {
   const sheets = layout.manholes.sheets
     .map(name => workbook.getWorksheet(name))
@@ -665,6 +946,7 @@ function fillManholes(
   ]);
   if (plan.droppedItems > 0) {
     warnOverflow(extraction, 'structures', extraction.manholes.length, plan.placedItems);
+    adjustments.blankPrice.push({ section: 'MANHOLES', label: `${plan.droppedItems} structure(s) over template capacity`, reason: 'not written to the workbook (template full)' });
   }
   writePlanHeadings(layout.manholes, plan);
   plan.cells.forEach((cell) => {
@@ -685,17 +967,85 @@ function fillManholes(
     } else if (mh.structureType !== 'CHAMBER' && mh.structureType !== 'OGS') {
       extraction.warnings.push(`${mh.description}: top elevation and low invert not both read — depth left blank, price it by hand.`);
     }
-    // No depth means no precast price, and a diameter alone breaks it: LONG's lookup row for
-    // 1200mm at 0m is a literal #N/A (SHORT's silently priced it ~$1,045). Leave L blank.
-    const hasDepth = hasPair || (mh.depth != null && mh.depth > 0);
     setCellValue(sheet, `E${row}`, mh.highInvert || undefined);
     setCellValue(sheet, `F${row}`, mh.pipeOutDiameter || undefined);
     if (mh.structureType !== 'CHAMBER' && mh.structureType !== 'OGS') setCellValue(sheet, `G${row}`, mh.structureType ?? undefined);
     if (mh.addMaterials) setCellValue(sheet, `H${row}`, mh.addMaterials);
     if (mh.addLE) setCellValue(sheet, `I${row}`, mh.addLE);
-    if (mh.depth != null) forceSetCellValue(sheet, `J${row}`, mh.depth);
     if (mh.drop != null) forceSetCellValue(sheet, `K${row}`, mh.drop);
-    if (mh.diameter != null && hasDepth) forceSetCellValue(sheet, `L${row}`, mh.diameter);
+
+    // PR94 cascade root: the precast price is VLOOKUP(L+M, table) where
+    // L = diameter and M = depth - frameCover + 0.3*pipeOut/1000 + 0.3.
+    // The table encodes diameter+depth in one key (1200+depth,
+    // 1500+depth, …) with literal #N/A sentinel rows at the shallow
+    // edge of each diameter band: 1200mm needs M>=1.0 (LONG), 1500mm
+    // M>=1.33, 1800mm M>=1.67 (LONG), 2400mm M>=2.0. A row inside a
+    // sentinel band (baseline: 24 rows in 8 jobs — 2400mm @1.89m,
+    // 1500mm @1.0–1.3m, 1200mm @0–0.95m) errored N/Q/T/U/V, the
+    // MANHOLE TOTALS, and the whole SUMMARY. Worse, a no-depth row
+    // still priced in SHORT (template L HLOOKUPs a diameter from the
+    // pipe-out size in F, sentinel value ~$3.9k phantom) and errored
+    // in LONG. Every written row now either prices or is explicit
+    // blank-price (L forced 0, which zeroes N/P/T/U/V cleanly):
+    // Chamber by type OR by description (CULTEC/JELLYFISH/OGS/…): a
+    // description-chamber the extractor did not type must not silently
+    // price as a regular manhole (blankPriceCount already claimed it
+    // unpriced). JF/valve/BFP proxy rows price as manholes, flagged.
+    const isChamber = ((mh.structureType === 'CHAMBER' || mh.structureType === 'OGS')
+      || chamberPriceFlags([mh.description]).blank.length > 0)
+      && !isManholeProxyChamber(mh.description);
+    const pairDepth = hasPair ? Math.round((top! - low!) * 100) / 100 : null;
+    let depth = mh.depth != null && mh.depth > 0 ? mh.depth : pairDepth;
+    if (isChamber) {
+      forceSetCellValue(sheet, `L${row}`, 0);
+      if (depth != null) forceSetCellValue(sheet, `J${row}`, depth);
+      adjustments.blankPrice.push({ section: 'MANHOLES', label: mh.description, reason: 'chamber/OGS blank-price (supplier price required)' });
+      return;
+    }
+    if (depth == null || depth <= 0) {
+      // No depth evidence: blank-price, never a phantom precast price
+      // (SHORT) or a section-killing #N/A (LONG) via the F→L HLOOKUP.
+      forceSetCellValue(sheet, `L${row}`, 0);
+      adjustments.blankPrice.push({ section: 'MANHOLES', label: mh.description, reason: 'no depth read — precast not priced' });
+      return;
+    }
+    let diameter = mh.diameter != null && mh.diameter > 0
+      ? mh.diameter
+      : mhDiameterFromPipe(mh.pipeOutDiameter, mh.structureType);
+    if (diameter == null) {
+      forceSetCellValue(sheet, `L${row}`, 0);
+      forceSetCellValue(sheet, `J${row}`, depth);
+      adjustments.blankPrice.push({ section: 'MANHOLES', label: mh.description, reason: 'no structure diameter and pipe-out size outside the template sizing table — precast not priced' });
+      return;
+    }
+    if (diameter < 1200) {
+      // 900mm is a real size but the precast table starts at 1200mm;
+      // price at the smallest table size and say so (PR89 floor pattern).
+      const note = `${mh.description}: ${diameter}mm structure is below the template precast table minimum — priced as 1200mm. Confirm size/pricing.`;
+      extraction.warnings.push(note);
+      adjustments.floored.push(note);
+      diameter = 1200;
+    }
+    const minM = MH_MIN_M[diameter];
+    const mValue = depth - params.manholes.frameCoverM + 0.3 * (mh.pipeOutDiameter || 0) / 1000 + 0.3;
+    if (minM != null && mValue < minM + 0.01) {
+      const flooredDepth = Math.ceil((depth + (minM + 0.01 - mValue)) * 100) / 100;
+      const note = `${mh.description}: depth ${depth}m at ${diameter}mm is inside the template precast table's #N/A sentinel band (needs M>=${minM}m) — priced at ${flooredDepth}m depth. Confirm shallow-structure pricing.`;
+      extraction.warnings.push(note);
+      adjustments.floored.push(note);
+      depth = flooredDepth;
+    }
+    if (diameter > 2400) {
+      const note = `${mh.description}: ${diameter}mm structure exceeds the template precast table (max 2400mm band) — precast priced at the table maximum. Confirm supplier pricing.`;
+      extraction.warnings.push(note);
+      adjustments.floored.push(note);
+    } else if (mValue > 8.67) {
+      const note = `${mh.description}: depth ${depth}m exceeds the template precast table's depth range — precast priced at the table maximum depth. Confirm pricing.`;
+      extraction.warnings.push(note);
+      adjustments.floored.push(note);
+    }
+    forceSetCellValue(sheet, `J${row}`, depth);
+    forceSetCellValue(sheet, `L${row}`, diameter);
   });
 
   // Fill catchbasin groups (Rows 53-56) - only on MANHOLES (1)
@@ -734,7 +1084,8 @@ function fillSewers(
   extraction: ExtractionResult,
   params: GlobalParams,
   layout: Layout,
-  classification: SystemClassification
+  classification: SystemClassification,
+  adjustments: PricingAdjustments
 ) {
   const sheets = layout.sewers.sheets
     .map(name => workbook.getWorksheet(name))
@@ -816,6 +1167,7 @@ function fillSewers(
   ]);
   if (plan.droppedItems > 0) {
     warnOverflow(extraction, 'sewer rows', runRows.length, plan.placedItems);
+    adjustments.blankPrice.push({ section: 'SEWER', label: `${plan.droppedItems} sewer row(s) over template capacity`, reason: 'not written to the workbook (template full)' });
   }
   writePlanHeadings(layout.sewers, plan);
   plan.cells.forEach((cell) => {
@@ -824,19 +1176,70 @@ function fillSewers(
     const { sheet, row } = cell;
 
     setCellValue(sheet, `B${row}`, sw.runLabel);
-    setCellValue(sheet, `C${row}`, sw.length || undefined);
-    setCellValue(sheet, `D${row}`, sw.pipeDiameter || undefined);
-    setCellValue(sheet, `E${row}`, sw.typeClass || undefined);
+    // PR94: every written run prices or is explicit blank-price. The
+    // pipe-price lookup (col T) misses — and cascades through
+    // U/X/AB/Z into the section total — when diameter/typeClass are
+    // blank or outside the tables (PVC table starts at 100mm, concrete
+    // at ~151mm key); the dig-rate lookup (col Q) misses below 1.0m
+    // depth or with no depth; an ocSc outside {1.1,1.2,2.1,2.2} zeroes
+    // the production rate and #DIV/0!s labour. Floor/default what has
+    // a convention, blank-price the rest, and say so per row.
+    const length = sw.length != null && sw.length > 0 ? sw.length : null;
+    if (length != null) setCellValue(sheet, `C${row}`, length);
+    else if (!sw.isLineItem) {
+      adjustments.blankPrice.push({ section: 'SEWER', label: sw.runLabel, reason: 'no length read — run not priced' });
+    }
+    let diameter = sw.pipeDiameter != null && sw.pipeDiameter > 0 ? sw.pipeDiameter : null;
+    if (length != null && diameter == null) {
+      adjustments.blankPrice.push({ section: 'SEWER', label: sw.runLabel, reason: 'no pipe diameter read — pipe material not priced (trench/labour only)' });
+    }
+    if (diameter != null && diameter < 100) {
+      const note = `${sw.runLabel}: ${diameter}mm pipe is below the template pipe-price table minimum — priced as 100mm. Confirm size/pricing.`;
+      extraction.warnings.push(note);
+      adjustments.floored.push(note);
+      diameter = 100;
+    }
+    if (diameter != null) setCellValue(sheet, `D${row}`, diameter);
+    let typeClass = sw.typeClass != null && sw.typeClass >= 1 && sw.typeClass < 3 ? sw.typeClass : null;
+    if (length != null && diameter != null && diameter < 161 && typeClass == null) {
+      // Only where the col-T lookup would actually miss: with no class
+      // the template reads the concrete table at diameter-10, whose
+      // first key is 151 — larger diameters already price that way
+      // (costing withholds the class question for them; A/B showed
+      // forcing a class there repriced 900–1800mm runs by tens of $k).
+      // Costing derives the census class for table diameters; this is
+      // the legacy backstop so small-diameter rows can price at all.
+      typeClass = 2.35;
+      const note = `${sw.runLabel}: pipe class factor ${sw.typeClass == null ? 'not read' : `read as ${sw.typeClass} (outside the 1.x/2.x class range)`} — priced at class ${typeClass} by diameter convention. Confirm the class.`;
+      extraction.warnings.push(note);
+      adjustments.floored.push(note);
+    }
+    if (typeClass != null) setCellValue(sheet, `E${row}`, typeClass);
     // PR72: column F is V/|| (open-cut/backfill factor, SME 1.1 native),
     // NOT pipe slope — writing slope here zeroed trench/labour formulas.
-    forceSetCellValue(sheet, `F${row}`, sw.ocSc ?? 1.1);
+    const ocSc = sw.ocSc != null && [1.1, 1.2, 2.1, 2.2].includes(sw.ocSc) ? sw.ocSc : 1.1;
+    if (sw.ocSc != null && ocSc !== sw.ocSc) {
+      const note = `${sw.runLabel}: V/|| factor ${sw.ocSc} is not a template value (1.1/1.2/2.1/2.2) — priced at 1.1 native backfill. Confirm.`;
+      extraction.warnings.push(note);
+      adjustments.floored.push(note);
+    }
+    forceSetCellValue(sheet, `F${row}`, ocSc);
     // PR89: template labour HLOOKUP table starts at depth 1.0m; a derived
     // depth below that (PR85 endpoint-mean, e.g. 0.7/0.9 on Keele) returns
     // #N/A and poisons the whole SUMMARY. Floor the written depth at the
     // lookup minimum and say so — pricing at 1.0m beats an error total.
+    // PR94: no depth at all on a priced run gets the costing 1.5m
+    // convention default instead of the same #N/A.
     if (sw.depth != null && sw.depth > 0 && sw.depth < 1) {
-      extraction.warnings.push(`${sw.runLabel}: derived depth ${sw.depth}m is below the template pricing floor — priced at 1.0m depth. Confirm shallow-run pricing.`);
+      const note = `${sw.runLabel}: derived depth ${sw.depth}m is below the template pricing floor — priced at 1.0m depth. Confirm shallow-run pricing.`;
+      extraction.warnings.push(note);
+      adjustments.floored.push(note);
       forceSetCellValue(sheet, `G${row}`, 1);
+    } else if (length != null && !(sw.depth != null && sw.depth > 0)) {
+      const note = `${sw.runLabel}: no depth read — priced at the 1.5m convention default depth. Confirm depth.`;
+      extraction.warnings.push(note);
+      adjustments.floored.push(note);
+      forceSetCellValue(sheet, `G${row}`, 1.5);
     } else {
       forceSetCellValue(sheet, `G${row}`, sw.depth || undefined);
     }
@@ -849,7 +1252,8 @@ function fillWatermain(
   workbook: ExcelJS.Workbook,
   extraction: ExtractionResult,
   params: GlobalParams,
-  layout: Layout
+  layout: Layout,
+  adjustments: PricingAdjustments
 ) {
   const sheets = layout.watermainRuns.sheets
     .map(name => workbook.getWorksheet(name))
@@ -890,6 +1294,9 @@ function fillWatermain(
 
   // Runs: SHORT 13..18, LONG 14..19 (per TEMPLATE_LAYOUT).
   warnOverflow(extraction, 'watermain runs', extraction.watermain.length, blockCapacity(layout.watermainRuns));
+  if (extraction.watermain.length > blockCapacity(layout.watermainRuns)) {
+    adjustments.blankPrice.push({ section: 'WATERMAIN', label: `${extraction.watermain.length - blockCapacity(layout.watermainRuns)} watermain run(s) over template capacity`, reason: 'not written to the workbook (template full)' });
+  }
   extraction.watermain.forEach((wm, idx) => {
     const slot = slotFor(workbook, layout.watermainRuns, idx);
     if (!slot) return; // over capacity — reported by warnOverflow above
@@ -900,12 +1307,35 @@ function fillWatermain(
     // NOT fabricated: facts arrive aggregated by diameter (reconcile),
     // so legs cannot be recovered here without aggregation loss.
     if (typeof sheet.getCell(`B${row}`).value === 'string') sheet.getCell(`B${row}`).value = null;
-    setCellValue(sheet, `C${row}`, wm.length || undefined);
-    setCellValue(sheet, `D${row}`, wm.pipeDiameter || undefined);
-    setCellValue(sheet, `F${row}`, wm.ocSc);
+    // PR94: a written WM row prices or is explicit blank-price. Blank
+    // length already blank-prices cleanly (every money formula scales
+    // by C) but must flag the section PARTIAL; a diameter outside the
+    // C900 price table (col E prices only 100/150/200/250/300 exact —
+    // baseline 50/63/400mm rows) silently zeroed pipe material while
+    // trench/labour priced. An ocSc outside {1.1,1.2,2.1,2.2} or a
+    // non-positive cover distorts trench/labour — default + say so.
+    const length = wm.length != null && wm.length > 0 ? wm.length : null;
+    if (length != null) setCellValue(sheet, `C${row}`, length);
+    else adjustments.blankPrice.push({ section: 'WATERMAIN', label: wm.sizeAndType, reason: 'blank length — run not priced' });
+    if (wm.pipeDiameter) setCellValue(sheet, `D${row}`, wm.pipeDiameter);
+    if (length != null && ![100, 150, 200, 250, 300].includes(wm.pipeDiameter)) {
+      adjustments.blankPrice.push({ section: 'WATERMAIN', label: wm.sizeAndType, reason: `${wm.pipeDiameter}mm is outside the template C900 pipe-price table (100–300mm) — pipe material not priced (trench/labour only)` });
+    }
+    const ocSc = wm.ocSc != null && [1.1, 1.2, 2.1, 2.2].includes(wm.ocSc) ? wm.ocSc : 1.1;
+    if (wm.ocSc != null && ocSc !== wm.ocSc) {
+      const note = `${wm.sizeAndType}: V/|| factor ${wm.ocSc} is not a template value (1.1/1.2/2.1/2.2) — priced at 1.1. Confirm.`;
+      extraction.warnings.push(note);
+      adjustments.floored.push(note);
+    }
+    setCellValue(sheet, `F${row}`, ocSc);
     if (wm.addMaterials) setCellValue(sheet, `G${row}`, wm.addMaterials);
     if (wm.addLE) setCellValue(sheet, `H${row}`, wm.addLE);
-    forceSetCellValue(sheet, `J${row}`, wm.avgCover);
+    if (wm.avgCover != null && wm.avgCover > 0) forceSetCellValue(sheet, `J${row}`, wm.avgCover);
+    else if (wm.avgCover != null) {
+      const note = `${wm.sizeAndType}: average cover ${wm.avgCover}m cannot price — template default cover kept. Confirm cover.`;
+      extraction.warnings.push(note);
+      adjustments.floored.push(note);
+    }
   });
 
   // Specials: SHORT 24..53, LONG 25..54 — stops before the pre-filled "One Locks" rows.
@@ -913,6 +1343,9 @@ function fillWatermain(
   const spSheet = workbook.getWorksheet(sp.sheet);
   const spCapacity = sp.lastRow - sp.firstRow + 1;
   warnOverflow(extraction, 'watermain specials', extraction.watermainSpecials.length, spCapacity);
+  if (extraction.watermainSpecials.length > spCapacity) {
+    adjustments.blankPrice.push({ section: 'WATERMAIN', label: `${extraction.watermainSpecials.length - spCapacity} watermain special(s) over template capacity`, reason: 'not written to the workbook (template full)' });
+  }
   if (spSheet) {
     // PR72: One Locks / TRACER have template-owned rows below the specials
     // block — route them there instead of consuming specials slots.
@@ -959,6 +1392,11 @@ function fillWatermain(
       .map(({ special }) => special);
     sortedSpecials.slice(0, spCapacity).forEach((special, idx) => {
       const row = sp.firstRow + idx;
+      if (!(special.quantity > 0)) {
+        adjustments.blankPrice.push({ section: 'WATERMAIN', label: special.specialName, reason: 'no quantity read — special not priced' });
+      } else if (!special.costEach && !special.anodeCost && !special.laborEach && !special.thrustBlock) {
+        adjustments.blankPrice.push({ section: 'WATERMAIN', label: special.specialName, reason: 'no unit cost read — special not priced' });
+      }
       setCellValue(spSheet, `B${row}`, special.specialName);
       setCellValue(spSheet, `C${row}`, special.quantity || undefined);
       setCellValue(spSheet, `D${row}`, special.costEach || undefined);
@@ -968,7 +1406,7 @@ function fillWatermain(
     });
   }
 
-  fillValves(workbook, extraction, layout);
+  fillValves(workbook, extraction, layout, adjustments);
 }
 
 /** First integer in a size label ("50 mm" -> 50, "200mm GV" -> 200), else null. */
@@ -983,7 +1421,7 @@ export function parseSizeMm(label: unknown): number | null {
  * row by size and its quantity is ADDED into P, so the row's own $/valve applies.
  * A size with no row is reported, not written.
  */
-function fillValves(workbook: ExcelJS.Workbook, extraction: ExtractionResult, layout: Layout) {
+function fillValves(workbook: ExcelJS.Workbook, extraction: ExtractionResult, layout: Layout, adjustments: PricingAdjustments) {
   const vt = layout.valveTable;
   const sheet = workbook.getWorksheet(vt.sheet);
   if (!sheet) return;
@@ -1003,6 +1441,7 @@ function fillValves(workbook: ExcelJS.Workbook, extraction: ExtractionResult, la
       extraction.warnings.push(
         `Valve "${v.valveSize}" x${v.quantity}: size not in the template's valve table (${known} mm) — NOT written to the workbook.`
       );
+      adjustments.blankPrice.push({ section: 'WATERMAIN', label: `Valve ${v.valveSize} x${v.quantity}`, reason: `size not in the template valve table (${known} mm) — not priced` });
       continue;
     }
     const pCell = sheet.getCell(`P${row}`);

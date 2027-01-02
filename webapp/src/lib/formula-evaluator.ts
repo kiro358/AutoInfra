@@ -15,9 +15,14 @@
  *
  * Scope: the template formula dialect (census PR74: IF, HLOOKUP,
  * VLOOKUP, SUM, SUMIFS, TRUNC, ROUND, PI, OR, AND, TODAY, NA,
- * arithmetic, comparisons, cross-sheet refs, ranges). Anything
- * outside it evaluates to a loud #VALUE! cached result and is
- * counted in the returned stats — never silently left stale.
+ * arithmetic, comparisons, cross-sheet refs, ranges).
+ *
+ * PR94 error cascade: a formula that still errors after the
+ * spreadsheet layer's input flooring / IFERROR isolation is cached
+ * as 0 — never as an Excel error value in the delivered workbook —
+ * and named in the returned stats so the caller can flag the job
+ * PARTIAL loudly. IFERROR catches are likewise recorded per cell
+ * (iferrorCells): isolation must never be silent either.
  */
 import ExcelJS from 'exceljs';
 
@@ -32,8 +37,14 @@ type Value = number | string | boolean | null;
 export interface RecalcStats {
   evaluated: number;
   errors: number;
-  /** Formula cells whose cached result is an Excel error (#N/A etc.). */
+  /** PR94: formula cells that evaluated to an Excel error (#N/A etc.).
+   *  Their cached result is written as 0 (no error values are delivered);
+   *  the caller must surface these cells as a PARTIAL pricing flag. */
   errorCells: string[];
+  /** PR94: cells where an IFERROR(...) isolation wrapper caught an error
+   *  and substituted its fallback. Recorded so isolation is never silent;
+   *  the caller classifies benign blank-row catches vs written-row ones. */
+  iferrorCells: string[];
 }
 
 const ERROR_CODES = ['#N/A', '#VALUE!', '#REF!', '#DIV/0!', '#NAME?', '#NUM!', '#NULL!'];
@@ -317,6 +328,9 @@ function toText(v: Value): string {
 export class WorkbookEvaluator {
   private memo = new Map<string, Value>();
   private visiting = new Set<string>();
+  /** PR94: cell currently being evaluated (for IFERROR catch attribution). */
+  private currentCell: string | null = null;
+  readonly iferrorCells = new Set<string>();
   private sheetByName = new Map<string, ExcelJS.Worksheet>();
 
   constructor(private workbook: ExcelJS.Workbook) {
@@ -354,10 +368,13 @@ export class WorkbookEvaluator {
     let result: Value;
     if (formula != null) {
       this.visiting.add(key);
+      const prevCell = this.currentCell;
+      this.currentCell = key;
       try {
         result = this.evalNode(new Parser(tokenize(formula.replace(/^=/, ''))).parse(), ws.name);
       } finally {
         this.visiting.delete(key);
+        this.currentCell = prevCell;
       }
     } else {
       result = this.rawValue(cell);
@@ -490,7 +507,13 @@ export class WorkbookEvaluator {
       }
       case 'IFERROR': {
         try { return ev(0); } catch (e) {
-          if (e instanceof FormulaError) return ev(1);
+          if (e instanceof FormulaError) {
+            // PR94: record the catch against the cell being evaluated so
+            // the spreadsheet layer can flag written rows loudly instead
+            // of the isolation silently zeroing them.
+            if (this.currentCell) this.iferrorCells.add(`${this.currentCell} (${e.code})`);
+            return ev(1);
+          }
           throw e;
         }
       }
@@ -611,7 +634,7 @@ export class WorkbookEvaluator {
 
   /** Evaluate every formula cell and store its cached result. */
   recalculate(): RecalcStats {
-    const stats: RecalcStats = { evaluated: 0, errors: 0, errorCells: [] };
+    const stats: RecalcStats = { evaluated: 0, errors: 0, errorCells: [], iferrorCells: [] };
     this.workbook.eachSheet((ws) => {
       ws.eachRow({ includeEmpty: false }, (row) => {
         row.eachCell({ includeEmpty: false }, (cell) => {
@@ -627,15 +650,21 @@ export class WorkbookEvaluator {
           } catch (e) {
             const code = e instanceof FormulaError ? e.code : '#VALUE!';
             stats.errors++;
-            if (stats.errorCells.length < 50) stats.errorCells.push(`${ws.name}!${cell.address} (${code})`);
+            if (stats.errorCells.length < 500) stats.errorCells.push(`${ws.name}!${cell.address} (${code})`);
+            // PR94: never deliver an error cached value. The formula is
+            // preserved (Excel still shows the error live on edit, which
+            // is the estimator's cue), the cached result is 0 so totals
+            // and previews sum the priced rows, and errorCells above
+            // makes the caller flag the job PARTIAL — not silent.
             cell.value = {
               formula,
-              result: { error: code },
+              result: 0,
             } as unknown as ExcelJS.CellFormulaValue;
           }
         });
       });
     });
+    stats.iferrorCells = [...this.iferrorCells];
     return stats;
   }
 }

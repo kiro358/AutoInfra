@@ -376,6 +376,17 @@ describe('priceTakeoff — derivations (PR 11: drop, typeClass)', () => {
     expect(items[1].defaultApplied?.source).toContain('53% agreement');
   });
 
+  it('PR94: an SDR rating misread as the class (35) is re-derived, recorded', () => {
+    const out = priceTakeoff(emptyFacts({ sewers: [run({ typeClass: 35 })] }));
+    expect(out.sewers[0].typeClass).toBe(2.35);
+    expect(tcItems(out).some((w) => /outside the template's 1\.x\/2\.x class range/.test(w.question))).toBe(true);
+  });
+
+  it('PR94: a non-positive stated sewer depth falls back instead of erroring', () => {
+    const out = priceTakeoff(emptyFacts({ sewers: [run({ depth: 0 })] }));
+    expect(out.sewers[0].depth).toBe(1.5);
+  });
+
   it('never overwrites a stated typeClass and records nothing for it', () => {
     const out = priceTakeoff(emptyFacts({ sewers: [run({ typeClass: 1.4 })] }));
     expect(out.sewers[0].typeClass).toBe(1.4);

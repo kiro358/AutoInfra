@@ -75,6 +75,12 @@ export const DEFAULT_COSTING: CostingRules = {
     { token: 'DROP', addMaterials: 3000, addLE: 3000 },
     { token: 'VALVE CHAMBER', addMaterials: 3000, addLE: 3000 },
     { token: 'DCVC', addMaterials: 3000, addLE: 3000 },
+    // PR98 exact-formula batch: orifice plate $1,500 + $500 (SME
+    // 2026-12-30 round 3; corpus (1500,500) pair x15, e.g. "MH 3/O.P.").
+    // "/O.P" requires the slash form so initials cannot trigger it.
+    { token: 'ORIFICE', addMaterials: 1500, addLE: 500 },
+    { token: '/O.P', addMaterials: 1500, addLE: 500 },
+    { token: 'OCS', addMaterials: 1500, addLE: 500 },
   ],
   catchbasin: {
     defaultWallThickness: 4,
@@ -90,7 +96,9 @@ export const DEFAULT_COSTING: CostingRules = {
   pipeAddOns: {
     // SME 2026-12-30 round 3: insulation $100/m material + $50/m labour.
     insulation: { mtrlPerM: 100, lePerM: 50 },
-    connection: { mtrl: 500, le: 250 },
+    // PR98: CONN. adder $3,000 + $3,000 (corpus 67/81 rows, 60/73
+    // deduped; the old 500/250 was the corpus's rarest exception, 1 row).
+    connection: { mtrl: 3000, le: 3000 },
     wye: { mtrl: 880 },
   },
   standardFees: {
@@ -102,7 +110,10 @@ export const DEFAULT_COSTING: CostingRules = {
     specialAnodeCost: 100,
     valveBoxCost: 285,
     valveAnodeCost: 150,
-    valveLaborPerValve: 150,
+    // PR98: template $LAB/V column is blank and corpus implied labour
+    // is modal $0 at every size (exactly $150 in 1/122 rows) — the
+    // $150/valve was prod-invented. Leave blank.
+    valveLaborPerValve: 0,
   },
 };
 
@@ -233,21 +244,39 @@ export function priceTakeoff(
     });
   }
   let sewerDepthDefaulted = 0;
+  // PR98: estimator lengths are integer metres, rounded UP (truth
+  // 966/966 sewer + 79/79 WM integer; corpus 2,020/2,020). Ceil at
+  // pricing so pipe, insulation, VIDEO and tracer all use the same
+  // integer length. Null/zero lengths stay blank (never invented).
+  let lengthsCeiled = 0;
+  const ceilLength = (len: number | null | undefined): number | null => {
+    if (len == null || !(len > 0)) return len ?? null;
+    const c = Math.ceil(len);
+    if (c !== len) lengthsCeiled++;
+    return c;
+  };
 
   // --- Sewers first (manhole diameters depend on connected pipe sizes) ---
   const sewers: SewerRun[] = facts.sewers.map((s, i) => {
+    const length = s.isLineItem ? s.length : ceilLength(s.length);
     let addMaterials = 0;
     let addLE = 0;
-    if (s.length && !s.isLineItem) {
+    if (length && !s.isLineItem) {
       const label = (s.runLabel || '').toUpperCase();
+      // PR98 branch-precedence fix: adders STACK. The old if/else chain
+      // took only the first branch, so a CONN+INS run got insulation
+      // only and missed the $6,000 connection adder (corpus stacks:
+      // CONN+INS rows carry insulation on top of 3000/3000).
       if (label.includes('/INS')) {
-        addMaterials = s.length * rules.pipeAddOns.insulation.mtrlPerM;
-        addLE = s.length * rules.pipeAddOns.insulation.lePerM;
-      } else if (label.includes('CONN')) {
-        addMaterials = rules.pipeAddOns.connection.mtrl;
-        addLE = rules.pipeAddOns.connection.le;
-      } else if (label.includes('WYE')) {
-        addMaterials = rules.pipeAddOns.wye.mtrl;
+        addMaterials += length * rules.pipeAddOns.insulation.mtrlPerM;
+        addLE += length * rules.pipeAddOns.insulation.lePerM;
+      }
+      if (label.includes('CONN')) {
+        addMaterials += rules.pipeAddOns.connection.mtrl;
+        addLE += rules.pipeAddOns.connection.le;
+      }
+      if (label.includes('WYE')) {
+        addMaterials += rules.pipeAddOns.wye.mtrl;
       }
     }
     // Type/class factor: the workbooks state it by diameter convention (H2),
@@ -315,7 +344,7 @@ export function priceTakeoff(
     return {
       item: i + 1,
       runLabel: displayLabel(s.runLabel),
-      length: s.length,
+      length,
       pipeDiameter: s.pipeDiameter,
       typeClass,
       slope: s.slope,
@@ -553,10 +582,14 @@ export function priceTakeoff(
     laborRates: { ...rules.laborRates },
   };
 
-  // --- Standard sewer fees (once per project, only if there are sewers) ---
+  // --- Standard sewer fees (once per project) ---
+  // PR98 fee floor: LAYOUT/AS BUILT are per-project fees (corpus
+  // 110/114 exact $5,000 each), not per-sewer — gating on sewers>0
+  // dropped $10,000 from every empty/failed extraction. Always emit;
+  // VIDEO stays $15 x sewer length ($0 when none captured).
   // A fee row the drawing already lists (e.g. an extracted "VIDEO" line item) is priced
   // in place rather than duplicated; missing ones are appended.
-  if (sewers.length > 0) {
+  {
     const totalSewerLength = sewers.reduce(
       (sum, s) => (!s.isLineItem && s.length ? sum + s.length : sum),
       0
@@ -633,7 +666,7 @@ export function priceTakeoff(
     return {
       item: i + 1,
       sizeAndType: w.sizeAndType,
-      length: w.length,
+      length: ceilLength(w.length) ?? 0,
       pipeDiameter: w.pipeDiameter,
       ocSc: w.ocSc ?? 1.1,
       addMaterials: 0,
@@ -643,6 +676,11 @@ export function priceTakeoff(
     };
   });
 
+  // PR98: T.S./chamber-class specials carry $3,000 labour each
+  // (corpus (total-qty*unit)/qty = $3,225 = $225 anode+thrust +
+  // $3,000 labour: T.S. 43/48, CHAMBER 16/17, DCV 9/10, METER 10/12,
+  // CHECK VALVE 3/3). Fittings stay $225, one-locks $100 (already exact).
+  const CHAMBER_CLASS_SPECIAL = /T\.S\.|TAPPING|CHAMBER|\bDCV\b|METER|CHECK\s+VALVE/i;
   const watermainSpecials: WatermainSpecial[] = facts.watermainSpecials.map((sp, i) => ({
     item: i + 1,
     specialName: sp.specialName,
@@ -650,8 +688,23 @@ export function priceTakeoff(
     costEach: 0,
     thrustBlock: 1, // desired-sheet convention (PR72)
     anodeCost: rules.watermain.specialAnodeCost,
-    laborEach: 0,
+    laborEach: CHAMBER_CLASS_SPECIAL.test(sp.specialName) ? 3000 : 0,
   }));
+  const chamberClassSpecials = watermainSpecials.filter((sp) => sp.laborEach > 0);
+  if (chamberClassSpecials.length > 0) {
+    withheld.push({
+      entity: 'Watermain specials', field: 'laborEach', kind: 'derived',
+      question: `T.S./chamber-class special(s) (${chamberClassSpecials.map((sp) => sp.specialName).join(', ')}) priced with $3,000 labour each on top of anode+thrust — corpus convention (total = qty x (unit + $3,225)). Fitting unit price itself is still blank. Confirm.`,
+      defaultApplied: { value: 3000, source: 'PR98 exact formula: T.S./chamber-class specials labour $3,000 (corpus 43/48 T.S., 16/17 chamber)' },
+    });
+  }
+  if (lengthsCeiled > 0) {
+    withheld.push({
+      entity: 'Pipe runs', field: 'length', kind: 'derived',
+      question: `${lengthsCeiled} run length(s) rounded UP to the next integer metre — estimator convention (truth lengths are integer metres). Confirm.`,
+      defaultApplied: { value: 'ceil to integer metre', source: 'PR98 exact formula: length ceil (truth 966/966 sewer, 79/79 WM integer)' },
+    });
+  }
 
   // PR90 tracer convention (audit pr90_work/audit.md): TRACER qty =
   // total pipe metres in 22/22 priced golden projects (template formula

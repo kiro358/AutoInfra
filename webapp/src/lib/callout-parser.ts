@@ -810,8 +810,15 @@ const ELEV_DIR = 'NORTH|SOUTH|EAST|WEST|UPSTREAM|DOWNSTREAM|BOTTOM|OUTLET|INLET|
 // "W INV. 274.63"); the whole-line anchor keeps the stormwater sense of "LID"
 // (low-impact development, always mid-sentence in notes) from ever matching.
 const ELEV_TYPE = 'T\\/G|T\\.\\s?G|TG|TOP(?:\\s+OF)?(?:\\s+GRATE|\\s+GRATING)?|RIM|GRATE|GRATING|LID|INVERT|INV';
+// PR94 (empty-audit fix 3, 179/066 field loss): offices also write a status
+// prefix ("New W INV=281.50", "Ex.SW INV=±281.20", "EX. N INV=189.31±"), a
+// slash direction for a through invert ("N/S INV=±281.22"), ± BEFORE the
+// value as well as after, and a leading dash before TOP ("-TOP=282.95").
+// The whole-line anchor still keeps notes prose out.
+const ELEV_STATUS = '(?:NEW|EXISTING|EX|RETAIN|PROP)\\.?\\s*';
+const ELEV_DIR_PAIR = `(?:${ELEV_DIR})(?:\\/(?:${ELEV_DIR}))?`;
 const ELEV_RE = new RegExp(
-  `^\\s*(?:(${ELEV_DIR})[\\s.]+)?(${ELEV_TYPE})\\.?(?:\\s+EL(?:EV(?:ATION)?)?\\.?)?\\s*(?:(${ELEV_DIR})\\b\\.?\\s*)?[:=]?\\s*(\\d{2,3}(?:\\.\\d{1,3})?)\\s*±?\\s*$`,
+  `^\\s*(?:${ELEV_STATUS})?(?:-\\s*(?=TOP\\b))?(?:(${ELEV_DIR_PAIR})[\\s.]+)?(${ELEV_TYPE})\\.?(?:\\s+EL(?:EV(?:ATION)?)?\\.?)?\\s*(?:(${ELEV_DIR_PAIR})\\b\\.?\\s*)?[:=]?\\s*±?\\s*(\\d{2,3}(?:\\.\\d{1,3})?)\\s*±?\\s*$`,
   'i',
 );
 const DIR_ALIASES: Record<string, string> = {

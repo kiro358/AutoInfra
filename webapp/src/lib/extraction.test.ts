@@ -29,6 +29,10 @@ import {
   isDualReadTriggerDisabled,
   DUAL_READ_MIN_PATH_OPS,
   DUAL_READ_MIN_KEYWORD_HITS,
+  isLowYieldDualReadDisabled,
+  LOW_YIELD_MAX_YIELD,
+  LOW_YIELD_MAX_RUN_YIELD,
+  LOW_YIELD_MIN_TEXT_CHARS,
   unionLocatedPages,
   selectImageOnlyCandidates,
   applyImageOnlyRecheck,
@@ -1359,6 +1363,145 @@ describe('assembleHybridTakeoff — dual-read trigger (PR46)', () => {
   it('threshold constants are the census-calibrated values', () => {
     expect(DUAL_READ_MIN_PATH_OPS).toBe(10_000);
     expect(DUAL_READ_MIN_KEYWORD_HITS).toBe(50);
+  });
+});
+
+describe('assembleHybridTakeoff — low-yield dual-read (PR94)', () => {
+  const ptPage = (page: number, items: { text: string; x: number; y: number }[]): PageText => ({
+    page, width: 2592, height: 1728,
+    items: items.map((i) => ({ ...i, width: 120, height: 12 })),
+  });
+
+  // ~8k chars of notes prose: dense text layer, nothing assemblable in it.
+  const notes = Array.from({ length: 100 }, (_, i) => ({
+    text: 'ALL WORK SHALL CONFORM TO THE MUNICIPAL STANDARDS AND SPECIFICATIONS FOR SERVICING',
+    x: 100, y: 1400 - i * 14,
+  }));
+  const sizesLine = { text: '250mm 300mm 375mm 450mm 525mm 600mm 750mm 900mm 1050mm 1200mm', x: 100, y: 1500 };
+
+  // The 075 shape: notes-only texty page — one structure + one run read
+  // from the layer (yield 2, run yield 1) over ~8k text chars; the boxed
+  // callouts exist only in the rendered page.
+  const notesOnlyPage = ptPage(1, [
+    { text: 'STMH 1', x: 100, y: 900 },
+    { text: 'T/G=224.95', x: 105, y: 885 },
+    { text: 'N INV=223.35', x: 105, y: 870 },
+    { text: '45.0m - 250mmØ PVC STM @ 0.50%', x: 400, y: 900 },
+    sizesLine,
+    ...notes,
+  ]);
+
+  // A healthy texty page at the same text density: yield 10, runs 6.
+  const healthyPage = ptPage(2, [
+    ...[1, 2, 3, 4].map((n) => ({ text: `STMH ${n}`, x: 100 + n * 200, y: 900 })),
+    ...[1, 2, 3, 4].map((n) => ({ text: 'T/G=224.95', x: 105 + n * 200, y: 885 })),
+    ...Array.from({ length: 6 }, (_, i) => ({
+      text: `${(20 + i * 3).toFixed(1)}m - 250mmØ PVC STM @ 0.50%`, x: 400, y: 800 - i * 30,
+    })),
+    sizesLine,
+    ...notes,
+  ]);
+
+  const visionTiles: TileTranscript[] = [
+    { tile: 1, blocks: [['MH 7', 'RIM: 90.50', 'INV: 88.10'], ['22.0m - 200mmØ PVC @ 1.00%']] },
+  ];
+
+  it('fixtures have the routing properties the tests rely on', () => {
+    expect(isTextyPage(notesOnlyPage)).toBe(true);
+    expect(isTextyPage(healthyPage)).toBe(true);
+    const chars = notesOnlyPage.items.reduce((a, i) => a + i.text.length, 0);
+    expect(chars).toBeGreaterThanOrEqual(8_000);
+    const solo = assembleTextTakeoff([notesOnlyPage], 'T');
+    expect(countEntities(solo)).toBe(2);
+    expect(solo.sewers.length + solo.watermain.length).toBe(1);
+    expect(countEntities(assembleTextTakeoff([healthyPage], 'T'))).toBeGreaterThanOrEqual(10);
+  });
+
+  it('also vision-transcribes a notes-only low-yield page, text facts kept', async () => {
+    const transcribe = vi.fn(async (_pages: number[]) => visionTiles);
+    const out = await assembleHybridTakeoff([notesOnlyPage], [1], 'T', transcribe);
+
+    expect(transcribe).toHaveBeenCalledTimes(1);
+    expect(transcribe).toHaveBeenCalledWith([1]);
+    expect(out.lowYieldPageNums).toEqual([1]);
+    expect(out.rasterPageNums).toEqual([1]);
+    expect(out.fallbackPageNums).toEqual([]);
+    expect(out.runFallbackPageNums).toEqual([]);
+    expect(out.textyPageYields[1]).toBe(2);
+    expect(out.textyPageRunYields[1]).toBe(1);
+    // Text facts survive (primary) AND the vision facts land.
+    const labels = out.facts.structures.map((s) => s.description);
+    expect(labels).toContain('STMH 1');
+    expect(labels).toContain('MH 7');
+    expect(out.facts.sewers.some((s) => s.pipeDiameter === 200 && s.length === 22.0)).toBe(true);
+  });
+
+  it('does NOT fire on a healthy dense texty page', async () => {
+    const transcribe = vi.fn(async (_pages: number[]) => visionTiles);
+    const out = await assembleHybridTakeoff([healthyPage], [2], 'T', transcribe);
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(out.lowYieldPageNums).toEqual([]);
+    expect(out.rasterPageNums).toEqual([]);
+  });
+
+  it('does NOT fire on a low-yield page whose text layer is sparse (<3,000 chars)', async () => {
+    const sparse = ptPage(3, notesOnlyPage.items.filter((i) => !notes.some((n) => n.text === i.text)));
+    expect(sparse.items.reduce((a, i) => a + i.text.length, 0)).toBeLessThan(LOW_YIELD_MIN_TEXT_CHARS);
+    const transcribe = vi.fn(async (_pages: number[]) => visionTiles);
+    const out = await assembleHybridTakeoff([sparse], [3], 'T', transcribe);
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(out.lowYieldPageNums).toEqual([]);
+    expect(out.rasterPageNums).toEqual([]);
+  });
+
+  it('does NOT fire when run yield exceeds the ceiling, however dense the layer', async () => {
+    const twoRuns = ptPage(4, [
+      ...notesOnlyPage.items,
+      { text: '60.0m - 300mmØ PVC STM @ 0.35%', x: 400, y: 800 },
+    ]);
+    const solo = assembleTextTakeoff([twoRuns], 'T');
+    expect(countEntities(solo)).toBe(3);
+    expect(solo.sewers.length + solo.watermain.length).toBe(2);
+    const transcribe = vi.fn(async (_pages: number[]) => visionTiles);
+    const out = await assembleHybridTakeoff([twoRuns], [4], 'T', transcribe);
+    expect(transcribe).not.toHaveBeenCalled();
+    expect(out.lowYieldPageNums).toEqual([]);
+  });
+
+  it('stays disjoint from the earlier fallbacks: a dense zero-yield page routes as zero-yield only', async () => {
+    const denseZero = ptPage(5, [sizesLine, ...notes]);
+    expect(countEntities(assembleTextTakeoff([denseZero], 'T'))).toBe(0);
+    const transcribe = vi.fn(async (_pages: number[]) => visionTiles);
+    const out = await assembleHybridTakeoff([denseZero], [5], 'T', transcribe);
+    expect(out.fallbackPageNums).toEqual([5]);
+    expect(out.lowYieldPageNums).toEqual([]);
+    expect(out.rasterPageNums).toEqual([5]);
+  });
+
+  it('kill switch: DISABLE_LOW_YIELD_DUAL_READ suppresses firing', async () => {
+    expect(isLowYieldDualReadDisabled({})).toBe(false);
+    expect(isLowYieldDualReadDisabled({ DISABLE_LOW_YIELD_DUAL_READ: '1' })).toBe(true);
+    expect(isLowYieldDualReadDisabled({ DISABLE_LOW_YIELD_DUAL_READ: 'true' })).toBe(true);
+    expect(isLowYieldDualReadDisabled({ DISABLE_LOW_YIELD_DUAL_READ: 'false' })).toBe(false);
+    expect(isLowYieldDualReadDisabled({ DISABLE_LOW_YIELD_DUAL_READ: '0' })).toBe(false);
+    const prev = process.env.DISABLE_LOW_YIELD_DUAL_READ;
+    process.env.DISABLE_LOW_YIELD_DUAL_READ = '1';
+    try {
+      const transcribe = vi.fn(async (_pages: number[]) => visionTiles);
+      const out = await assembleHybridTakeoff([notesOnlyPage], [1], 'T', transcribe);
+      expect(transcribe).not.toHaveBeenCalled();
+      expect(out.lowYieldPageNums).toEqual([]);
+      expect(out.rasterPageNums).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.DISABLE_LOW_YIELD_DUAL_READ;
+      else process.env.DISABLE_LOW_YIELD_DUAL_READ = prev;
+    }
+  });
+
+  it('threshold constants are the audit-calibrated values', () => {
+    expect(LOW_YIELD_MAX_YIELD).toBe(3);
+    expect(LOW_YIELD_MAX_RUN_YIELD).toBe(1);
+    expect(LOW_YIELD_MIN_TEXT_CHARS).toBe(3_000);
   });
 });
 

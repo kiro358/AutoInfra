@@ -36,9 +36,9 @@ export const TakeoffSummaryBar: React.FC<TakeoffSummaryBarProps> = ({
       sub: bridge?.length
         ? bridge.map((b) => `${b.label} ${formatCurrency(b.total)}`).join(' · ') +
           (markup && markup > 0.01 ? ` · MARKUP ${formatCurrency(markup)}` : '') +
-          (blankPriceCount ? ` · ⚠ ${blankPriceCount} unpriced (supplier quote)` : '') +
+          (blankPriceCount ? ` · ⚠ ${blankPriceCount} unpriced row${blankPriceCount === 1 ? '' : 's'}` : '') +
           (proxyPricedCount ? ` · ${proxyPricedCount} proxy-priced` : '') +
-          (incompleteSections?.length ? ` · ⚠ PARTIAL — ${incompleteSections.join(', ')} total errored` : '')
+          (incompleteSections?.length ? ` · ⚠ PARTIAL — ${incompleteSections.join(', ')} priced rows only` : '')
         : 'All trades combined',
       icon: <DollarIcon size={16} />,
     },

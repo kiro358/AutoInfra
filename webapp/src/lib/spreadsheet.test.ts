@@ -275,15 +275,16 @@ describe('populateTemplate — 460 Bayly St E regressions', () => {
     expect(val(wb, 'MANHOLES (1)', 'D12')).toBe(85.94);
   });
 
-  it('leaves the diameter blank on a row with no depth (LONG prices 1200mm @ 0m as #N/A)', async () => {
+  it('blank-prices a row with no depth (PR94: L forced 0, no HLOOKUP phantom/#N/A)', async () => {
     const { wb } = await build(facts({ structures: [
       { ...st('HEADWALL 1'), topElevation: null, lowInvert: null },
       ...Array.from({ length: 40 }, (_, i) => st(`MH ${i + 1}`)),
     ] }));
     expect(val(wb, 'MANHOLES (1)', 'B11')).toBe('HEADWALL 1');
-    // The template's own size formula stays (it yields 0 with no pipe size), as on the
-    // estimator's sheet for "HW 1 / RIP RAP" and "902 HD".
-    expect(formulaOf(wb.getWorksheet('MANHOLES (1)')!, 'L11')).toContain('HLOOKUP');
+    // PR94: diameter forced 0 so the row blank-prices cleanly instead of
+    // the template HLOOKUP sizing it from pipe-out (SHORT phantom price,
+    // LONG #N/A cascade).
+    expect(val(wb, 'MANHOLES (1)', 'L11')).toBe(0);
     expect(val(wb, 'MANHOLES (1)', 'L12')).toBe(1200);
   });
 
@@ -666,6 +667,140 @@ describe('PR85 grouping (desired-sheet census)', () => {
     }));
     expect(colB(wb, 'WATERMAIN (1)', 24, 27)).toEqual([
       '300*150 T.S.,T.V.,B.', '150*50 TEE', '150*90 BEND', '50*90 BEND',
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PR94 manhole/section error cascade. Fixtures are the real failing rows
+// from the 46-job dev baseline (~/workspace/autoinfra-data/baseline):
+// 2026-108 MH 1 2400mm@1.89m, 2026-170 STMH 1500mm@1.0/1.3m,
+// 2026-079 MH 2 1200mm@0.03m, 2026-184 no-depth CBMH (LONG #N/A /
+// SHORT phantom), plus the zero-section false-PARTIAL that flagged
+// all 10 LONG jobs. Every written row prices or blank-prices flagged;
+// no error cached values are delivered.
+// ---------------------------------------------------------------------------
+describe('PR94 error cascade', () => {
+  const errorCachedCells = (wb: ExcelJS.Workbook): string[] => {
+    const out: string[] = [];
+    wb.eachSheet((ws) => ws.eachRow((r) => r.eachCell((c) => {
+      const v = c.value as { result?: unknown; error?: string } | null;
+      if (v && typeof v === 'object') {
+        if (typeof v.error === 'string') out.push(`${ws.name}!${c.address} literal ${v.error}`);
+        const res = v.result as { error?: string } | undefined;
+        if (res && typeof res === 'object' && res.error) out.push(`${ws.name}!${c.address} ${res.error}`);
+      }
+    })));
+    return out;
+  };
+  const buildReport = async (f: TakeoffFacts) => {
+    const ex = priceTakeoff(f);
+    const report: PopulateReport = { summaryCells: {}, summaryErrors: [] };
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load((await populateTemplate(ex, PARAMS, report)) as unknown as ArrayBuffer);
+    return { ex, wb, report };
+  };
+  const mh = (description: string, o: Partial<StructureFact> = {}): StructureFact => ({
+    description, topElevation: 100, lowInvert: 97, highInvert: null,
+    pipeOutDiameter: 300, structureType: null, depth: null, ...o,
+  });
+
+  it('zero-total sections are complete, not PARTIAL (all 10 LONG baseline jobs)', async () => {
+    const { wb, report } = await buildReport(facts({
+      structures: Array.from({ length: 40 }, (_, i) => mh(`STMH ${i + 1}`)),
+    }));
+    expect(report.totals?.incompleteSections).toBeUndefined();
+    expect(report.totals?.sections.map((x) => x.label)).toEqual(['SEWER', 'MANHOLES', 'WATERMAIN']);
+    expect(errorCachedCells(wb)).toEqual([]);
+    const empty = await buildReport(facts({}));
+    expect(empty.report.totals?.incompleteSections).toBeUndefined();
+    expect(errorCachedCells(empty.wb)).toEqual([]);
+  });
+
+  it('2400mm @ 1.89m (2026-108 MH 1) floors depth and prices, no cascade', async () => {
+    const { ex, wb, report } = await buildReport(facts({
+      structures: [
+        mh('MH 1', { topElevation: 239.78, lowInvert: 237.89, highInvert: 237.92, pipeOutDiameter: null, diameter: 2400 }),
+        mh('MH 2'),
+      ],
+    }));
+    expect(report.totals?.incompleteSections).toBeUndefined();
+    expect(report.totals?.sections.find((x) => x.label === 'MANHOLES')!.total).toBeGreaterThan(0);
+    expect(ex.warnings.some((w) => /MH 1: depth 1\.89m at 2400mm.*priced at 2\.01m/.test(w))).toBe(true);
+    expect(errorCachedCells(wb)).toEqual([]);
+  });
+
+  it('1500mm @ 1.3m (2026-170) and 1200mm @ 0.03m (2026-079) floor and price', async () => {
+    const a = await buildReport(facts({
+      structures: [mh('STMH 3', { topElevation: 257.9, lowInvert: 256.6, pipeOutDiameter: null, diameter: 1500 })],
+    }));
+    expect(a.ex.warnings.some((w) => /STMH 3: depth 1\.3m at 1500mm.*priced at 1\.34m/.test(w))).toBe(true);
+    expect(a.report.totals?.incompleteSections).toBeUndefined();
+    expect(errorCachedCells(a.wb)).toEqual([]);
+    const b = await buildReport(facts({
+      structures: [mh('MH 2', { topElevation: 101.09, lowInvert: 101.06, pipeOutDiameter: null })],
+    }));
+    expect(b.ex.warnings.some((w) => /MH 2: depth 0\.03m at 1200mm.*priced at 1\.01m/.test(w))).toBe(true);
+    expect(errorCachedCells(b.wb)).toEqual([]);
+  });
+
+  it('no-depth structure blank-prices flagged; section sums priced rows only (2026-184)', async () => {
+    const { ex, wb, report } = await buildReport(facts({
+      structures: [
+        mh('CBMH 402', { topElevation: null, lowInvert: null, pipeOutDiameter: 375 }),
+        mh('MH 1'),
+      ],
+      sewers: Array.from({ length: 45 }, (_, i) => run(i + 1)),
+    }));
+    expect(report.totals?.incompleteSections).toEqual(['MANHOLES']);
+    expect(report.totals?.blankPriceCount).toBe(1);
+    expect(report.totals?.sections.find((x) => x.label === 'MANHOLES')!.total).toBeGreaterThan(0);
+    expect(ex.warnings.some((w) => /blank-price.*CBMH 402/.test(w))).toBe(true);
+    expect(auditText(wb)).toContain('CBMH 402');
+    expect(errorCachedCells(wb)).toEqual([]);
+  });
+
+  it('sewer rows: sub-100mm dia, SDR class, zero depth, blank length/dia', async () => {
+    const { ex, wb, report } = await buildReport(facts({
+      sewers: [
+        { runLabel: 'A-B', isLineItem: false, length: 10, pipeDiameter: 75, typeClass: 35, slope: 1, depth: 0 },
+        { runLabel: 'C-D', isLineItem: false, length: null, pipeDiameter: 300, typeClass: null, slope: 1, depth: null },
+        { runLabel: 'E-F', isLineItem: false, length: 20, pipeDiameter: null, typeClass: null, slope: 1, depth: null },
+      ] as never,
+    }));
+    expect(report.totals?.incompleteSections).toEqual(['SEWER']);
+    expect(report.totals?.sections.find((x) => x.label === 'SEWER')!.total).toBeGreaterThan(0);
+    expect(ex.warnings.some((w) => /A-B: 75mm pipe.*priced as 100mm/.test(w))).toBe(true);
+    expect(errorCachedCells(wb)).toEqual([]);
+  });
+
+  it('watermain: 50mm pipe material and blank length flag PARTIAL, totals still sum', async () => {
+    const { wb, report } = await buildReport(facts({
+      watermain: [
+        { sizeAndType: '50mm', length: 40, pipeDiameter: 50, ocSc: null, avgCover: null },
+        { sizeAndType: '200mm', length: 0, pipeDiameter: 200, ocSc: null, avgCover: null },
+      ] as never,
+    }));
+    expect(report.totals?.incompleteSections).toEqual(['WATERMAIN']);
+    expect(report.totals?.blankPriceCount).toBe(2);
+    expect(report.totals?.grandTotal).toBeGreaterThan(0);
+    expect(errorCachedCells(wb)).toEqual([]);
+  });
+
+  it('parseSummaryTotals: zero section complete, errored section partial', async () => {
+    const wb = await loadTemplate('LONG');
+    const ws = wb.getWorksheet('SUMMARY OF ESTIMATE')!;
+    const set = (ref: string, n: number) => { ws.getCell(ref).value = { formula: '1', result: n } as never; };
+    // Unused LONG sheets cache 0, which ExcelJS drops from the model.
+    set('Q10', 100); ws.getCell('Q11').value = { formula: '1' } as never;
+    set('Q14', 50); ws.getCell('Q15').value = { formula: '1' } as never;
+    set('Q17', 25); set('Q19', 175); set('Q25', 192.5);
+    const totals = parseSummaryTotals(ws, 'LONG', []);
+    expect(totals?.incompleteSections).toBeUndefined();
+    expect(totals?.sections).toEqual([
+      { label: 'SEWER', total: 100 },
+      { label: 'MANHOLES', total: 50 },
+      { label: 'WATERMAIN', total: 25 },
     ]);
   });
 });

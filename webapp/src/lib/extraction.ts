@@ -748,14 +748,18 @@ export interface HybridAssembly {
   transcript: TileTranscript[];
   /** Located pages routed to the text layer. */
   textyPageNums: number[];
-  /** Pages actually vision-transcribed (non-texty + zero-yield and
-   *  zero-run-yield fallbacks + dual-read trigger pages). */
+  /** Pages actually vision-transcribed (non-texty + zero-yield,
+   *  zero-run-yield and low-yield fallbacks + dual-read trigger pages). */
   rasterPageNums: number[];
   /** Texty pages re-routed to vision because their text layer yielded zero entities. */
   fallbackPageNums: number[];
   /** Texty pages that yielded entities but ZERO pipe runs and were ALSO
    *  vision-transcribed, text facts kept (the zero-run-yield fallback). */
   runFallbackPageNums: number[];
+  /** Texty pages whose solo yield is near-zero (≤3 entities, ≤1 pipe
+   *  run) despite a dense text layer (≥3,000 chars) and were ALSO
+   *  vision-transcribed, text facts kept (the PR94 low-yield dual-read). */
+  lowYieldPageNums: number[];
   /** Texty pages that yielded entities WITH pipe runs but whose text layer
    *  provably carries only part of the annotation set (zero elevation
    *  items at full callout density over a dense vector drawing) and were
@@ -817,6 +821,28 @@ export function isDualReadTriggerDisabled(env: Record<string, string | undefined
   return isSpecialistDisabled('dual-read-trigger', env);
 }
 
+/**
+ * Low-yield dual-read kill switch (PR94). Default (unset) is ON, behind
+ * the specialist registry like the dual-read trigger — the registry's
+ * 'disable-when-set' convention, so DISABLE_LOW_YIELD_DUAL_READ=false
+ * can never read as "disable".
+ */
+export function isLowYieldDualReadDisabled(env: Record<string, string | undefined> = process.env): boolean {
+  return isSpecialistDisabled('low-yield-dual-read', env);
+}
+
+/** Maximum solo entity yield for the low-yield dual-read: at or below
+ *  this, a dense text layer is demonstrably not carrying the sheet's
+ *  annotation set (healthy texty pages yield 10–45; 075's pages yield
+ *  2 and 3 — PR94 empty audit). */
+export const LOW_YIELD_MAX_YIELD = 3;
+/** Maximum solo pipe-run yield for the low-yield dual-read. */
+export const LOW_YIELD_MAX_RUN_YIELD = 1;
+/** Minimum text-layer characters for the low-yield dual-read: the
+ *  layer must be dense (notes/prose/title block, ~8k chars on 075) so
+ *  a sparse fragment page never spends vision tiles. */
+export const LOW_YIELD_MIN_TEXT_CHARS = 3_000;
+
 /** Minimum vector path operators for the dual-read trigger: a full CAD
  *  sheet's drawn density (PR26's drawn-content gate proves "a drawing" at
  *  ≥1,000; a page that might hide a drawn schedule under a partial text
@@ -877,6 +903,20 @@ export interface AssembleHybridOptions {
  * — all drawing-dense plan sheets — for at most 176 extra tiles corpus-
  * wide (≤4 pages / ≤80 tiles in any one project). See pr24_evidence.md.
  *
+ * Low-yield dual-read (PR94, empty-audit fix 2): the residual shape the
+ * two fallbacks miss is a texty page that yields a LITTLE — 075's p1/p2
+ * yield 2/3 entities with 1 pipe run each, so neither zero test fires —
+ * while its text layer is dense (~8k chars of notes/prose/title block)
+ * and the sheet's boxed callouts never entered the layer at all. A
+ * texty page with solo yield ≤ 3, solo run yield ≤ 1 and ≥ 3,000 text
+ * chars is therefore ALSO vision-transcribed, text facts kept, text
+ * wins the merge. Healthy texty pages yield 10–45 and never fire; the
+ * dev-corpus firing set is ~6 pages / 5 projects (075×2, 059 p4,
+ * 094 p4, 113 p5, 184 p2) — bounded tile cost, same merge discipline
+ * as the PR46 dual-read. The three fallbacks stay disjoint: a page an
+ * earlier fallback already routed is recorded under that fallback only.
+ * Disable with DISABLE_LOW_YIELD_DUAL_READ.
+ *
  * Dual-read trigger (PR46): the two fallbacks cover pages whose text layer
  * yields nothing (or no runs). The residual shape is a texty page that
  * yields entities WITH runs while part of its annotation set never entered
@@ -929,6 +969,8 @@ export async function assembleHybridTakeoff(
 
   const fallbackPageNums: number[] = [];
   const runFallbackPageNums: number[] = [];
+  const lowYieldPageNums: number[] = [];
+  const lowYieldDisabled = isLowYieldDualReadDisabled();
   const textyPageYields: Record<number, number> = {};
   const textyPageRunYields: Record<number, number> = {};
   for (const page of textyPages) {
@@ -945,6 +987,16 @@ export async function assembleHybridTakeoff(
       // carries any, are strokes the text layer cannot read — vision
       // gets the page too, and the merge adds whatever it finds.
       runFallbackPageNums.push(page.page);
+      rasterSet.add(page.page);
+    } else if (
+      !lowYieldDisabled
+      && y <= LOW_YIELD_MAX_YIELD
+      && runY <= LOW_YIELD_MAX_RUN_YIELD
+      && page.items.reduce((a, i) => a + i.text.length, 0) >= LOW_YIELD_MIN_TEXT_CHARS
+    ) {
+      // Near-zero yield off a dense text layer: the layer carries the
+      // notes, not the callouts — vision gets the page too, text kept.
+      lowYieldPageNums.push(page.page);
       rasterSet.add(page.page);
     }
   }
@@ -1122,7 +1174,7 @@ export async function assembleHybridTakeoff(
     };
   }
   return {
-    facts, transcript, textyPageNums, rasterPageNums, fallbackPageNums, runFallbackPageNums,
+    facts, transcript, textyPageNums, rasterPageNums, fallbackPageNums, runFallbackPageNums, lowYieldPageNums,
     dualReadPageNums, dualReadSignals,
     wmHookPageNums, wmHookSignals,
     textCounts: entityCountsByKind(textFacts),
@@ -1939,6 +1991,10 @@ async function extractFromPDFInner(
       const dualReadPages = pages.filter((p) => p.dualReadTrigger).map((p) => p.page);
       if (dualReadPages.length > 0) {
         specialists['dual-read-trigger'] = { fired: dualReadPages.length, pages: dualReadPages };
+      }
+      const lowYieldPages = pages.filter((p) => p.lowYieldFallback).map((p) => p.page);
+      if (lowYieldPages.length > 0) {
+        specialists['low-yield-dual-read'] = { fired: lowYieldPages.length, pages: lowYieldPages };
       }
       // PR66: dense-raster tiling firings, recorded at tile-planning
       // time (resolveTileDpi). Detail carries the boosted DPI per
@@ -2825,6 +2881,9 @@ async function extractFromPDFInner(
         if (hybrid.runFallbackPageNums.length > 0) {
           console.log(`      [extraction.ts] hybrid: texty page(s) ${hybrid.runFallbackPageNums.join(', ')} yielded structures but zero pipe runs from the text layer — also vision-transcribed (text facts kept, vision adds).`);
         }
+        if (hybrid.lowYieldPageNums.length > 0) {
+          console.log(`      [extraction.ts] hybrid: texty page(s) ${hybrid.lowYieldPageNums.join(', ')} yielded near-zero entities off a dense text layer — also vision-transcribed (text facts kept, vision adds).`);
+        }
         if (hybrid.dualReadPageNums.length > 0) {
           console.log(`      [extraction.ts] hybrid: texty page(s) ${hybrid.dualReadPageNums.join(', ')} carry a partial text layer (zero elevation items at full callout density over a dense drawing) — also vision-transcribed (text facts kept, vision adds).`);
         }
@@ -2882,6 +2941,7 @@ async function extractFromPDFInner(
         const rasterSetH = new Set(hybrid.rasterPageNums);
         const fallbackSetH = new Set(hybrid.fallbackPageNums);
         const runFallbackSetH = new Set(hybrid.runFallbackPageNums);
+        const lowYieldSetH = new Set(hybrid.lowYieldPageNums);
         const dualReadSetH = new Set(hybrid.dualReadPageNums);
         const wmHookSetH = new Set(hybrid.wmHookPageNums);
         attachDiagnostics(facts, 'hybrid',
@@ -2894,6 +2954,7 @@ async function extractFromPDFInner(
             tilesRendered: planH.get(p)?.rendered ?? null,
             ...(fallbackSetH.has(p) ? { zeroYieldFallback: true } : {}),
             ...(runFallbackSetH.has(p) ? { zeroRunYieldFallback: true } : {}),
+            ...(lowYieldSetH.has(p) ? { lowYieldFallback: true } : {}),
             ...(dualReadSetH.has(p) ? { dualReadTrigger: true, dualReadSignals: hybrid.dualReadSignals[p] } : {}),
             ...(wmHookSetH.has(p) ? { wmTableHook: true, wmTableHookSignals: hybrid.wmHookSignals[p] } : {}),
           })),

@@ -18,7 +18,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { SPECIALIST_REGISTRY, isSpecialistDisabled, type SpecialistId } from './specialists';
-import { isDualReadTriggerDisabled } from './extraction';
+import { isDualReadTriggerDisabled, isLowYieldDualReadDisabled } from './extraction';
 import { decodePageItemText } from './pdf-text';
 import { clampImplausibleCatchbasinGroups } from './reconcile';
 import { assembleTranscriptTakeoff } from './transcript-takeoff';
@@ -59,6 +59,7 @@ describe('specialist registry (PR47 Phase 1)', () => {
       'S10-value-first',
       'image-only-locator',
       'dual-read-trigger',
+      'low-yield-dual-read',
       'S2-wm-table-miner',
       'S4-col-frag',
       'dense-raster-tiling',
@@ -119,6 +120,13 @@ describe('specialist registry (PR47 Phase 1)', () => {
     for (const v of [undefined, '', 'false', '0', 'no', '1', 'true', 'FALSE', ' yes ']) {
       const env = v === undefined ? {} : { DISABLE_DUAL_READ_TRIGGER: v };
       expect(isDualReadTriggerDisabled(env)).toBe(isSpecialistDisabled('dual-read-trigger', env));
+    }
+  });
+
+  it('the low-yield dual-read kill switch delegates to the registry (agreement matrix)', () => {
+    for (const v of [undefined, '', 'false', '0', 'no', '1', 'true', 'FALSE', ' yes ']) {
+      const env = v === undefined ? {} : { DISABLE_LOW_YIELD_DUAL_READ: v };
+      expect(isLowYieldDualReadDisabled(env)).toBe(isSpecialistDisabled('low-yield-dual-read', env));
     }
   });
 });

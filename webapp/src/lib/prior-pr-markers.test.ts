@@ -63,7 +63,8 @@ const MARKERS: Array<[string, string, string]> = [
   ['lib/spreadsheet.ts', 'PR96 (audit classes 8/12)', 'PR96 blank-cost specials flag'],
   ['lib/costing-rules.ts', 'PR98 exact formula: T.S./chamber-class specials labour', 'PR98 T.S. labour $3,000'],
   ['lib/spreadsheet.ts', 'PR98 TESTING gate', 'PR98 TESTING zero when no WM captured'],
-  ['lib/spreadsheet.ts', 'PR98 silent-underprice flag', 'PR98 specials $225 flag'], 
+  ['lib/spreadsheet.ts', 'PR98 silent-underprice flag', 'PR98 specials $225 flag'],
+  ['lib/costing-rules.ts', 'PR99 SME CBMH labour adder', 'PR99 CBMH $900 / $3,000 labour SME rule'],
 ];
 
 describe('prior-PR markers survive rebases', () => {

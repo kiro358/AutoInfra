@@ -69,7 +69,10 @@ export interface CostingRules {
  */
 export const DEFAULT_COSTING: CostingRules = {
   structureSurcharge: [
-    { token: 'DCBMH', addMaterials: 1800, addLE: 0 },
+    // PR99 SME (2027-01-02): $900 material adder on ALL catch basin
+    // manholes — CBMH and DCBMH alike (corpus: CBMH 900 x364, DCBMH
+    // 900 x18, DCBMH 1800 x0; the old DCBMH 1800 was prod-invented).
+    { token: 'DCBMH', addMaterials: 900, addLE: 0 },
     { token: 'CBMH', addMaterials: 900, addLE: 0 },
     { token: 'EXT.DROP', addMaterials: 3000, addLE: 3000 },
     { token: 'DROP', addMaterials: 3000, addLE: 3000 },
@@ -482,6 +485,29 @@ export function priceTakeoff(
         addMaterials = rule.addMaterials;
         addLE = rule.addLE;
         break;
+      }
+    }
+
+    // PR99 SME (2027-01-02): CBMH/DCBMH +$3,000 labour when depth > 5m
+    // OR the structure sits on the property line. Depth is a read/
+    // derived value here; property-line position is only known when the
+    // captured label says so (PL / PROPERTY LINE token) — otherwise the
+    // adder is withheld and flagged, never assumed either way.
+    if (desc.includes('CBMH')) {
+      const onPropertyLine = /\bPROPERTY\s+LINE\b|\bPROP\.?\s+LINE\b|\bON\s+P\.?L\.?\b/.test(desc);
+      if ((depth !== null && depth !== undefined && depth > 5) || onPropertyLine) {
+        addLE += 3000;
+        withheld.push({
+          entity: st.description, field: 'addLE', kind: 'derived',
+          question: `+$3,000 CBMH labour adder applied (SME: depth > 5m or on property line; ${onPropertyLine ? 'property-line label captured' : `depth ${depth}m`}).`,
+          defaultApplied: { value: 3000, source: 'PR99 SME CBMH labour adder: depth>5m or property line' },
+        });
+      } else {
+        withheld.push({
+          entity: st.description, field: 'addLE', kind: 'withheld',
+          question: `CBMH labour adder not applied: depth ${depth ?? 'unknown'}m is not > 5m and property-line position was not captured. If this CBMH is on the property line, add $3,000 labour (SME rule).`,
+          defaultApplied: null,
+        });
       }
     }
 

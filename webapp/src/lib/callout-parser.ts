@@ -963,6 +963,14 @@ export function parseWatermainSpecial(line: string): ParsedWatermainSpecial | nu
   if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?(?:ONE\s*LOCK|MEGALUG|RESTRAINT)/i.exec(t))) {
     return { name: `${m[1]} One Locks`, quantity, kind: 'special' };
   }
+  // PR95: plugs/reducers are counted fittings in truth (150 PLUG
+  // n=25, 200*150 REDUCER n=7) but had no grammar — capture them.
+  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?[x×*]\s*(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?REDUCER/i.exec(t))) {
+    return { name: `${m[1]}*${m[2]} REDUCER`, quantity, kind: 'special' };
+  }
+  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?PLUG\b/i.exec(t))) {
+    return { name: `${m[1]} PLUG`, quantity, kind: 'special' };
+  }
   if (/\bTRACER\b/i.test(t) && !/WIRE\s*:/i.test(t)) {
     return { name: 'TRACER', quantity, kind: 'special' };
   }

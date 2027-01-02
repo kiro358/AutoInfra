@@ -51,6 +51,8 @@ const MARKERS: Array<[string, string, string]> = [
   ['lib/extraction.ts', 'DISABLE_LOW_YIELD_DUAL_READ', 'PR94 low-yield dual-read kill switch'],
   ['lib/specialists.ts', 'low-yield-dual-read', 'PR94 low-yield dual-read in registry'],
   ['lib/callout-parser.ts', 'ELEV_STATUS', 'PR94 elevation status-prefix grammar'],
+  ['lib/spreadsheet.ts', 'PR95 exact-formula: hydrants/risers have template side tables', 'PR95 hydrant/riser side-table routing'],
+  ['lib/costing-rules.ts', 'PR95 exact formula: tracer = full WM length', 'PR95 tracer exact formula'],
 ];
 
 describe('prior-PR markers survive rebases', () => {

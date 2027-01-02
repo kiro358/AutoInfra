@@ -1359,6 +1359,37 @@ function fillWatermain(
           }
         }
       }
+      // PR95 exact-formula: hydrants/risers have template side tables (HYDRANTS
+      // qty col O, RISERS by diameter col O) with real unit prices
+      // (~$6.7k/hydrant set, ~$2.8k/riser). Before PR95 they wrote
+      // as specials rows at anode+thrust only (~$225) — hydrants
+      // priced $0 in the baseline audit. Route qty to the side
+      // table; never both (no double count).
+      if (/HYDRANT/i.test(special.specialName) && !/LEAD/i.test(special.specialName)) {
+        for (let r = sp.firstRow; r <= sp.lastRow + 16; r++) {
+          if (String(spSheet.getCell(`N${r}`).value ?? '').trim().toUpperCase() === 'HYDRANTS') {
+            const cell = spSheet.getCell(`O${r + 1}`);
+            const existing = typeof cell.value === 'number' ? cell.value : 0;
+            cell.value = existing + special.quantity;
+            return false;
+          }
+        }
+      }
+      const riserM = /^(\d+)\s*(?:mm)?\s*RISER$/i.exec(special.specialName.trim());
+      if (riserM) {
+        let inRisers = false;
+        for (let r = sp.firstRow; r <= sp.lastRow + 16; r++) {
+          const n = String(spSheet.getCell(`N${r}`).value ?? '').trim().toUpperCase();
+          if (n === 'RISERS') { inRisers = true; continue; }
+          if (inRisers && n === `${riserM[1]}MM`) {
+            const cell = spSheet.getCell(`O${r}`);
+            const existing = typeof cell.value === 'number' ? cell.value : 0;
+            cell.value = existing + special.quantity;
+            return false;
+          }
+          if (inRisers && n.startsWith('TTL')) break;
+        }
+      }
       if (/^TRACER$/i.test(special.specialName)) {
         for (let r = sp.lastRow + 1; r <= sp.lastRow + 16; r++) {
           if (String(spSheet.getCell(`B${r}`).value ?? '').trim().toUpperCase() === 'TRACER') {
@@ -1407,6 +1438,7 @@ function fillWatermain(
   }
 
   fillValves(workbook, extraction, layout, adjustments);
+
 }
 
 /** First integer in a size label ("50 mm" -> 50, "200mm GV" -> 200), else null. */

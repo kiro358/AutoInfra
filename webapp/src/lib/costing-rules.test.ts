@@ -51,10 +51,28 @@ describe('priceTakeoff — structures', () => {
       })
     );
     expect(out.manholes[0].addMaterials).toBe(900);
-    expect(out.manholes[1].addMaterials).toBe(1800);
+    // PR99 SME: $900 on ALL catch basin manholes, DCBMH included.
+    expect(out.manholes[1].addMaterials).toBe(900);
     // DCBMH gets a fixed 1500mm barrel; CBMH with no pipe defaults to 1200mm
     expect(out.manholes[1].diameter).toBe(1500);
     expect(out.manholes[0].diameter).toBe(1200);
+  });
+
+  it('PR99 SME: CBMH +$3,000 labour when depth > 5m or on property line, else flagged withheld', () => {
+    const st = (description: string, depth: number | null) => ({
+      description, topElevation: null, lowInvert: null, highInvert: null,
+      pipeOutDiameter: null, structureType: null, depth,
+    });
+    const out = priceTakeoff(emptyFacts({ structures: [
+      st('CBMH 1', 5.4), st('CBMH 2', 5.0), st('DCBMH 3 ON PROPERTY LINE', 2.0), st('MH 4', 6.0),
+    ] }));
+    expect(out.manholes.map((m) => [m.addMaterials, m.addLE])).toEqual([
+      [900, 3000], [900, 0], [900, 3000], [0, 0],
+    ]);
+    const flags = (out.withheld ?? []).filter((w) => w.field === 'addLE');
+    expect(flags.map((w) => [w.entity, w.kind])).toEqual([
+      ['CBMH 1', 'derived'], ['CBMH 2', 'withheld'], ['DCBMH 3 ON PROPERTY LINE', 'derived'],
+    ]);
   });
 
   it('PR75: JF/valve/BFP priced as regular manholes; CULTEC stays unpriced', () => {

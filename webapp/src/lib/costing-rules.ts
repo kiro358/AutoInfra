@@ -659,6 +659,19 @@ export function priceTakeoff(
   // contradicted the golden set; full length is the estimator basis.
   // Only when lengths are known and no tracer was captured.
   const wmTotalLength = watermain.reduce((a, w) => a + (w.length > 0 ? w.length : 0), 0);
+  // PR95 exact-formula batch (Kiro 2027-01-02: deterministic only):
+  // tracer = WM length exactly — the template's own formula (=C20
+  // SHORT / =C21 LONG), corpus qty==WM length 84/86. Correct a
+  // captured tracer quantity to the formula value.
+  const capturedTracer = watermainSpecials.find((sp) => /TRACER/i.test(sp.specialName));
+  if (wmTotalLength > 0 && capturedTracer && capturedTracer.quantity !== wmTotalLength) {
+    withheld.push({
+      entity: 'TRACER', field: 'quantity', kind: 'derived',
+      question: `Tracer wire quantity corrected from ${capturedTracer.quantity}m to the full watermain length (${wmTotalLength}m) — template formula tracer = WM length. Confirm.`,
+      defaultApplied: { value: wmTotalLength, source: 'PR95 exact formula: tracer = full WM length (template =C20, corpus 84/86)' },
+    });
+    capturedTracer.quantity = wmTotalLength;
+  }
   if (wmTotalLength > 0 && !watermainSpecials.some((sp) => /TRACER/i.test(sp.specialName))) {
     const qty = wmTotalLength;
     watermainSpecials.push({

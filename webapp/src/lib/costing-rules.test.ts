@@ -414,3 +414,20 @@ describe('priceTakeoff — derivations (PR 11: drop, typeClass)', () => {
     expect(tcItems(out)).toHaveLength(0);
   });
 });
+
+describe('PR95 exact-formula batch', () => {
+  it('tracer corrected to full WM length (template formula)', () => {
+    const out = priceTakeoff(emptyFacts({
+      watermain: [{ sizeAndType: '150mm', length: 80, pipeDiameter: 150, ocSc: null, avgCover: null }],
+      watermainSpecials: [{ specialName: 'TRACER', quantity: 40 }],
+    }));
+    expect(out.watermainSpecials.find((s) => s.specialName === 'TRACER')?.quantity).toBe(80);
+    expect(out.watermain[0].avgCover).toBe(1.8); // corpus-exact 205/205
+  });
+  it('CB depth default 2.2m (corpus-exact 133/133)', () => {
+    const out = priceTakeoff(emptyFacts({
+      catchbasins: [{ type: 'SINGLE_CB', quantity: 2, wallThickness: null, depth: null }],
+    }));
+    expect(out.catchbasins.groups[0].depth).toBe(2.2);
+  });
+});

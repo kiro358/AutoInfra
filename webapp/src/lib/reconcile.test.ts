@@ -1195,3 +1195,57 @@ describe('gateWatermainSpecials (PR80)', () => {
     expect(gateWatermainSpecials({ ...facts, watermain: [wm(200)] }, { DISABLE_WM_SPECIALS_GATE: '1' }).dropped).toEqual([]);
   });
 });
+
+describe('PR97 dedupe/scope at reconcile', () => {
+  it('merges fingerprint+suffix duplicates, keeps 101C/102C twins', () => {
+    const twin = { topElevation: 219.72, lowInvert: 215.7, highInvert: 217.51, diameter: 1200, depth: 4.02 };
+    const r = reconcileTakeoff(emptyFacts({
+      structures: [
+        struct({ description: 'MH101', topElevation: 219.13, lowInvert: 215.4, diameter: 2400, depth: 3.73 }),
+        struct({ description: 'MH101-2400M', topElevation: 219.13, lowInvert: 215.4, diameter: 2400, depth: 3.73 }),
+        struct({ description: 'MH101C', ...twin }),
+        struct({ description: 'MH102C', ...twin }),
+      ],
+    }));
+    expect(r.structures.map((x) => x.description).sort()).toEqual(['MH101', 'MH101C', 'MH102C']);
+    expect(r.warnings.some((w) => /PR97/.test(w))).toBe(true);
+  });
+
+  it('merges identical hydrant rows and drops impossible-dia bend', () => {
+    const r = reconcileTakeoff(emptyFacts({
+      watermain: [{ sizeAndType: '200mm', length: 50, pipeDiameter: 200, ocSc: null, avgCover: null }],
+      watermainSpecials: [
+        { specialName: 'HYDRANT ASSEMBLY', quantity: 1 },
+        { specialName: 'HYDRANT ASSEMBLY', quantity: 1 },
+        { specialName: '15*11.25 BEND', quantity: 1 },
+      ],
+    }));
+    expect(r.watermainSpecials).toEqual([{ specialName: 'HYDRANT ASSEMBLY', quantity: 1 }]);
+  });
+
+  it('caps a CB group at the withheld enumeration scope count', () => {
+    const r = reconcileTakeoff(emptyFacts({
+      catchbasins: [{ type: 'SINGLE_CB', quantity: 42, wallThickness: null, depth: null }],
+      withheld: [{
+        entity: 'SINGLE_CB', field: 'scope', kind: 'withheld',
+        question: 'cap', defaultApplied: { value: 5, source: 'PR97 CB enumeration/EX-hash context count' },
+      }],
+    }));
+    expect(r.catchbasins).toEqual([{ type: 'SINGLE_CB', quantity: 5, wallThickness: null, depth: null }]);
+  });
+
+  it('drops hydrant only with existing/removal-only withheld scope item', () => {
+    const withItem = reconcileTakeoff(emptyFacts({
+      watermainSpecials: [{ specialName: 'HYDRANT ASSEMBLY', quantity: 1 }],
+      withheld: [{
+        entity: 'HYDRANT ASSEMBLY', field: 'scope', kind: 'withheld',
+        question: 'existing only', defaultApplied: { value: 0, source: 'PR97' },
+      }],
+    }));
+    expect(withItem.watermainSpecials).toEqual([]);
+    const noEvidence = reconcileTakeoff(emptyFacts({
+      watermainSpecials: [{ specialName: 'HYDRANT ASSEMBLY', quantity: 1 }],
+    }));
+    expect(noEvidence.watermainSpecials).toHaveLength(1);
+  });
+});

@@ -53,6 +53,11 @@ const MARKERS: Array<[string, string, string]> = [
   ['lib/callout-parser.ts', 'ELEV_STATUS', 'PR94 elevation status-prefix grammar'],
   ['lib/spreadsheet.ts', 'PR95 exact-formula: hydrants/risers have template side tables', 'PR95 hydrant/riser side-table routing'],
   ['lib/costing-rules.ts', 'PR95 exact formula: tracer = full WM length', 'PR95 tracer exact formula'],
+  ['lib/dedupe-scope.ts', 'PR97 Batch B — dedupe/scope exact-formula guards', 'PR97 dedupe/scope batch'],
+  ['lib/reconcile.ts', 'fingerprint-suffix-duplicate', 'PR97 structure fingerprint+suffix merge'],
+  ['lib/reconcile.ts', 'cb-enumeration-scope-cap', 'PR97 CB enumeration/EX-hash scope cap'],
+  ['lib/reconcile.ts', 'hydrant-existing-only-evidence', 'PR97 hydrant EX/REMOVE-only drop'],
+  ['lib/spreadsheet.ts', 'PR97 CB same-type group overwrite guard', 'PR97 CB same-type aggregate at fill'],
 ];
 
 describe('prior-PR markers survive rebases', () => {

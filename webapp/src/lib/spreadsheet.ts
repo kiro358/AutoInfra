@@ -1057,7 +1057,31 @@ function fillManholes(
       'DITCH_INLET_CB': 55,
       'DOUBLE_DITCH_INLET_CB': 56
     };
-    extraction.catchbasins.groups.forEach(g => {
+    // PR97 CB same-type group overwrite guard: each type owns ONE fixed
+    // template row (53-56), so two same-type groups written in sequence
+    // would last-win and silently drop quantity. Aggregate by type
+    // first — quantities sum (estimator groups of one type are additive
+    // splits), wall/depth/grate/addMaterials take the first stated
+    // value, with a warning when same-type groups disagree on them.
+    const cbByType = new Map<string, (typeof extraction.catchbasins.groups)[number]>();
+    for (const g of extraction.catchbasins.groups) {
+      const existing = cbByType.get(g.type);
+      if (!existing) {
+        cbByType.set(g.type, { ...g });
+      } else {
+        for (const field of ['wallThickness', 'depth', 'grateEach', 'addMaterials'] as const) {
+          if (existing[field] && g[field] && existing[field] !== g[field]) {
+            extraction.warnings.push(
+              `Catchbasin groups of type ${g.type} disagree on ${field} (${existing[field]} vs ${g[field]}); ` +
+              `quantities were summed into the single template row and the first value kept (PR97). Verify.`
+            );
+          }
+          existing[field] = existing[field] || g[field];
+        }
+        existing.quantity = (existing.quantity || 0) + (g.quantity || 0);
+      }
+    }
+    cbByType.forEach(g => {
       const row = cbMap[g.type];
       if (row) {
         setCellValue(primarySheet, `C${row}`, g.quantity || undefined);

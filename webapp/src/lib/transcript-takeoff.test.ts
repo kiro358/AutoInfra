@@ -873,3 +873,62 @@ describe('PR97 CB/hydrant scope in transcript assembly', () => {
     expect(facts.withheld?.some((w) => w.entity === 'HYDRANT ASSEMBLY')).toBe(false);
   });
 });
+
+describe('PR96 grammar batch — assembler wiring', () => {
+  it('assembles the 184 CB block (grate size + TC rim + dia invert)', () => {
+    const facts = assembleTranscriptTakeoff([
+      { tile: 1, blocks: [['Pr CB 408', '600x600mm', 'TC=247.70', 'E Inv=246.29']] },
+    ], 'T');
+    expect(facts.catchbasins).toEqual([
+      expect.objectContaining({ type: 'SINGLE_CB', quantity: 1 }),
+    ]);
+    expect(facts.warnings.filter((w) => w.includes('Unrecognized'))).toHaveLength(0);
+  });
+
+  it('assembles the 184 MH block with pipe-out diameter from invert lines', () => {
+    const facts = assembleTranscriptTakeoff([
+      { tile: 1, blocks: [['MH 1', 'TC=247.70', 'S Inv=245.34 (200)', 'N Inv=245.44 (375)']] },
+    ], 'T');
+    expect(facts.structures[0]).toMatchObject({
+      topElevation: 247.7, lowInvert: 245.34, highInvert: 245.44, pipeOutDiameter: 375,
+    });
+  });
+
+  it('reads the 087 structure-schedule row (bare dia + embedded-newline inverts)', () => {
+    const facts = assembleTranscriptTakeoff([
+      { tile: 1, blocks: [['CBMH 1* | 1200mm | 701.010 | 400.010 | 231.45 | NW 229.59\nSE 229.49']] },
+    ], 'T');
+    expect(facts.structures[0]).toMatchObject({
+      description: 'CBMH 1', diameter: 1200, topElevation: 231.45, lowInvert: 229.49, highInvert: 229.59,
+    });
+  });
+
+  it('reads the 124 schedule-dia row and the MHA1 label', () => {
+    const facts = assembleTranscriptTakeoff([
+      { tile: 1, blocks: [['MH1 | 1500 | 701.020 | 401.010'], ['MHA1 | 1200 | 701.010 | 401.010']] },
+    ], 'T');
+    const byDesc = new Map(facts.structures.map((s) => [s.description, s]));
+    expect(byDesc.get('MH1')?.diameter).toBe(1500);
+    expect(byDesc.get('MH 1A')?.diameter).toBe(1200);
+  });
+
+  it('captures the 159 tapping connection split across schedule cells', () => {
+    const facts = assembleTranscriptTakeoff([
+      { tile: 1, blocks: [['CONNECT PROP. | 150mmØ WTM TO EX. | 300mmØ WTM W/ | TAPPING SLEEVE & | VALVE PER | T-1104.02-3']] },
+    ], 'T');
+    expect(facts.watermainSpecials).toEqual([
+      expect.objectContaining({ specialName: '300*150 T.S.,T.V.,B.', quantity: 1 }),
+    ]);
+  });
+
+  it('captures bare valves and the (INSULATE) verb form', () => {
+    const facts = assembleTranscriptTakeoff([
+      { tile: 1, blocks: [['300mmØ VALVE'], ['100mmØ VALVE'], ['8.0m - 200mmØ', 'STORM @ 0.7%', '(INSULATE)']] },
+    ], 'T');
+    expect(facts.watermainValves).toEqual(expect.arrayContaining([
+      expect.objectContaining({ valveSize: '300 mm', quantity: 1 }),
+      expect.objectContaining({ valveSize: '100 mm', quantity: 1 }),
+    ]));
+    expect(facts.sewers[0].runLabel).toContain('/INS');
+  });
+});

@@ -52,7 +52,12 @@ export interface ParsedStructure {
    *  sanitary networks reuse the same numbers, so without this "MH 1" collides. */
   system?: 'SAN' | 'STM' | null;
 }
-export interface ParsedElevation { type: 'TG' | 'INV'; direction: string | null; value: number; }
+export interface ParsedElevation {
+  type: 'TG' | 'INV'; direction: string | null; value: number;
+  /** Pipe diameter stated on the invert line itself ("S Inv=245.34 (200)",
+   *  "E INV = 220.45 (Ø1200)"), when present (PR96). */
+  pipeDiameterMm?: number;
+}
 export interface ParsedWatermain {
   diameterMm: number;
   lengthM: number | null;
@@ -84,7 +89,9 @@ const ROMAN_CLASS: Record<string, number> = { I: 1, II: 2, III: 3, IV: 4, V: 5 }
 // "INS", "INS.", "P.INS", "POLY INS", "INSULATED", "INSULATION" — the leading \b after a
 // period or space means the POLY/P. prefixes need no branch of their own. "INSPECTION" is
 // NOT matched (no word boundary after its "INS").
-const INSULATED_RE = /\bINS(?:UL(?:ATED|ATION))?\b/i;
+// PR96: the verb form "(INSULATE)" (058: 16 callouts = truth's 16 insulated
+// runs) was missed by the ATED/ATION-only alternation.
+const INSULATED_RE = /\bINS(?:UL(?:ATE|ATED|ATION))?\b/i;
 // Watermain, including the branch forms that never say "water" at all (fire service,
 // hydrant lead). Deliberately NOT a bare \bWATER\b — that would swallow "WATER QUALITY UNIT".
 // PR25: two dialect gaps closed. "WTM" is the standard abbreviation a whole office
@@ -378,7 +385,7 @@ function calloutTextFullyConsumed(text: string): boolean {
     .replace(/\d{2,4}\s*(?:mm|#|Ø|DIAM|DIA)/gi, ' ')
     .replace(/\bS?DR[\s-]*\d{1,3}\b/gi, ' ')
     .replace(/\bCL(?:ASS)?\.?\s*(?:IV|III|II|I|V|\d{1,2})\b/gi, ' ')
-    .replace(/\b(?:PVC|HDPE|CONC|CSP|RCP|DI|SAN|SANITARY|STM|STORM|EX|EXIST|EXISTING|NEW|PROP|PROPOSED|PR|INS|INSULATED|INSULATION|POLY|OF)\b/gi, ' ');
+    .replace(/\b(?:PVC|HDPE|CONC|CSP|RCP|DI|SAN|SANITARY|STM|STORM|EX|EXIST|EXISTING|NEW|PROP|PROPOSED|PR|INS|INSULATE|INSULATED|INSULATION|POLY|OF)\b/gi, ' ');
   return /^[\s\-–—().,/Ø]*$/.test(rest);
 }
 
@@ -689,6 +696,24 @@ export function parseStructureLabel(line: string): ParsedStructure | null {
     };
   }
 
+  // PR96: letter-series manhole id written series-first ("MHA1",
+  // "MHA1 249C" — 063/124/129 structure schedules and callouts). The
+  // estimator writes the same structure "MH 1A" (truth in all three
+  // projects), so the label is rebuilt in that identity space and
+  // (A-series only: the R/P series in 056 is written "MH R 11" by the
+  // estimator and mostly out of takeoff scope — not this grammar's call)
+  // reconcile merges the schedule read (which carries the diameter)
+  // with the plan read instead of forming a second structure.
+  const letterSeries = /(?:^|[\s(])(EX\.?\s*|(?:NEW|PROP(?:OSED)?|PR)\.?\s+)?MH(A)(\d+)(?![\w-])/i.exec(line);
+  if (letterSeries) {
+    return {
+      label: `MH ${letterSeries[3]}${letterSeries[2].toUpperCase()}`,
+      kind: 'MH',
+      diameterMm: null,
+      existing: (letterSeries[1] ? /^EX/i.test(letterSeries[1]) : false) || LEADING_EX_RE.test(line),
+    };
+  }
+
   // Iterate through all candidate structure matches and return the first one that passes validation.
   // This allows scanning past rejected candidates (e.g., JF model codes) to find genuine structures
   // in the same line (e.g., hyphenated JF ids in parentheses after the model code).
@@ -809,7 +834,10 @@ const ELEV_DIR = 'NORTH|SOUTH|EAST|WEST|UPSTREAM|DOWNSTREAM|BOTTOM|OUTLET|INLET|
 // lid/rim elevation some offices write on every structure ("LID. 276.58" beside
 // "W INV. 274.63"); the whole-line anchor keeps the stormwater sense of "LID"
 // (low-impact development, always mid-sentence in notes) from ever matching.
-const ELEV_TYPE = 'T\\/G|T\\.\\s?G|TG|TOP(?:\\s+OF)?(?:\\s+GRATE|\\s+GRATING)?|RIM|GRATE|GRATING|LID|INVERT|INV';
+// PR96 (free-wins audit class 1, ~717 dropped lines): TC / T/C (top of curb,
+// 184/063/087/124/129 CB blocks) and RM (rim, 164) join the top synonyms, and
+// TOP OF MH (064) the TOP forms. T/C precedes TC so the slash form is whole.
+const ELEV_TYPE = 'T\\/C|T\\/G|T\\.\\s?G|TC|TG|TOP(?:\\s+OF)?(?:\\s+GRATE|\\s+GRATING|\\s+MH)?|RIM|RM|GRATE|GRATING|LID|INVERT|INV';
 // PR94 (empty-audit fix 3, 179/066 field loss): offices also write a status
 // prefix ("New W INV=281.50", "Ex.SW INV=±281.20", "EX. N INV=189.31±"), a
 // slash direction for a through invert ("N/S INV=±281.22"), ± BEFORE the
@@ -817,27 +845,112 @@ const ELEV_TYPE = 'T\\/G|T\\.\\s?G|TG|TOP(?:\\s+OF)?(?:\\s+GRATE|\\s+GRATING)?|R
 // The whole-line anchor still keeps notes prose out.
 const ELEV_STATUS = '(?:NEW|EXISTING|EX|RETAIN|PROP)\\.?\\s*';
 const ELEV_DIR_PAIR = `(?:${ELEV_DIR})(?:\\/(?:${ELEV_DIR}))?`;
+// PR96: the pipe diameter stated on the invert line, in the spellings the
+// audit census found: "(200)" / "(200 mm)" (184, Ultimate schedule),
+// "(150mmØ)" (154), "(Ø1200)" (186), "375mmØ" (079), "Ø300" / "250Ø" (139).
+// One captured token; the digits are extracted in code and range-checked.
+const ELEV_PIPE_DIA = String.raw`(?:\(\s*(?:Ø\s*)?\d{2,4}\s*(?:mm)?\s*Ø?\s*\)|\d{2,4}\s*mm\s*Ø|Ø\s*\d{2,4}|\d{2,4}\s*Ø)`;
+const ELEV_VALUE = String.raw`\d{2,3}(?:\.\d{1,3})?`;
+// PR96 additions to the core form, all whole-line anchored:
+//  - system prefix before the keyword ("SAN INV 291.64", 069);
+//  - direction glued after the value ("INV.=180.31NW", 159/177);
+//  - trailing pipe diameter (above), with an optional "m" unit on the
+//    value first ("N Inv = 212.80 m (200 mm)", Ultimate schedule cell).
 const ELEV_RE = new RegExp(
-  `^\\s*(?:${ELEV_STATUS})?(?:-\\s*(?=TOP\\b))?(?:(${ELEV_DIR_PAIR})[\\s.]+)?(${ELEV_TYPE})\\.?(?:\\s+EL(?:EV(?:ATION)?)?\\.?)?\\s*(?:(${ELEV_DIR_PAIR})\\b\\.?\\s*)?[:=]?\\s*±?\\s*(\\d{2,3}(?:\\.\\d{1,3})?)\\s*±?\\s*$`,
+  `^\\s*(?:${ELEV_STATUS})?(?:-\\s*(?=TOP\\b))?(?:(?:SAN|SANITARY|STM|STORM)\\s+)?(?:(?<dir1>${ELEV_DIR_PAIR})[\\s.]+)?(?<type>${ELEV_TYPE})\\.?(?:\\s+EL(?:EV(?:ATION)?)?\\.?)?\\s*(?:(?<dir2>${ELEV_DIR_PAIR})\\b\\.?\\s*)?[:=]?\\s*±?\\s*(?<value>${ELEV_VALUE})\\s*±?(?<glued>NE|NW|SE|SW|N|S|E|W)?\\s*(?:m\\b)?\\s*(?<dia>${ELEV_PIPE_DIA})?\\s*$`,
   'i',
 );
+// PR96 keyword-less invert forms (154/061): the direction and the pipe
+// diameter carry the meaning the INV keyword would have. Both require a
+// decimal value and a stated diameter, so a chainage or a bare direction
+// figure in the text layer still cannot pose as an invert (the bare
+// directional form stays block-seam-only in transcript-takeoff, PR42).
+const ELEV_COMPASS = 'NE|NW|SE|SW|N|S|E|W';
+const ELEV_DIR_VALUE_DIA_RE = new RegExp(
+  `^\\s*(?:${ELEV_STATUS})?(?<dir>${ELEV_COMPASS})\\s+(?<value>\\d{2,3}\\.\\d{1,3})\\s*(?<dia>${ELEV_PIPE_DIA})\\s*$`, 'i');
+// "E 300Ø 348.25" (061), "S 250Ø INV.181.45" (154): diameter before value.
+const ELEV_DIR_DIA_VALUE_RE = new RegExp(
+  `^\\s*(?:${ELEV_STATUS})?(?<dir>${ELEV_COMPASS})\\s+(?<dia>\\d{2,4}\\s*(?:mm)?\\s*Ø)\\s+(?:INV\\.?\\s*[:=]?\\s*)?(?<value>\\d{2,3}\\.\\d{1,3})\\s*$`, 'i');
+// PR96 value-first rim ("104.42 - RIM ELEV", 079 ×24): the keyword trails
+// the value, as in the detached T/G dialect, but RIM names itself so the
+// shared grammar can take it whole-line.
+// RIM only, and only in the evidenced spellings: the value-first T/G
+// form ("277.09 T/G") is S10's kill-switched dialect and must stay
+// behind its switch (specialists.test.ts), not leak into shared grammar.
+const ELEV_VALUE_FIRST_RE = new RegExp(
+  `^\\s*(?<value>\\d{2,3}\\.\\d{1,3})\\s*(?:-\\s*(?<type>RIM|RM)(?:\\s+ELEV\\.?)?|(?<type2>RIM|RM)\\s+ELEV\\.?)\\s*$`, 'i');
 const DIR_ALIASES: Record<string, string> = {
   NORTH: 'N', SOUTH: 'S', EAST: 'E', WEST: 'W',
   UPSTREAM: 'US', DOWNSTREAM: 'DS', BOT: 'BOTTOM', INLET: 'IN', OUTLET: 'OUT',
 };
 
+/** Pipe diameter from a captured ELEV_PIPE_DIA token, range-checked:
+ *  a stated size outside pipe range ("(25)") is a note reference, and
+ *  the whole line is refused rather than read without its diameter. */
+function elevationPipeDia(token: string | undefined): number | null | undefined {
+  if (!token) return undefined;
+  const dia = parseInt(token.match(/\d+/)![0], 10);
+  return dia >= 50 && dia <= 3000 ? dia : null;
+}
+
 export function parseElevation(line: string): ParsedElevation | null {
-  const m = ELEV_RE.exec(line);
-  if (!m) return null;
-  // Collapse the keyword's punctuation so "T/G", "T.G." and "T G" classify identically.
-  const keyword = m[2].toUpperCase().replace(/[\s./]/g, '');
-  const isTopOfGrate = keyword.startsWith('TG') || keyword.startsWith('TOP')
-    || keyword === 'RIM' || keyword === 'LID' || keyword.startsWith('GRAT');
-  const rawDirection = m[1] ?? m[3];
+  const m = ELEV_RE.exec(line) ?? ELEV_DIR_VALUE_DIA_RE.exec(line)
+    ?? ELEV_DIR_DIA_VALUE_RE.exec(line) ?? ELEV_VALUE_FIRST_RE.exec(line);
+  if (!m?.groups) return null;
+  const g = m.groups;
+  // OPSD catalogue numbers ("701.010") are never elevations (PR39 guard,
+  // applied here too: the value-first form could otherwise adopt one).
+  if (/^\d{3}\.0\d{2}$/.test(g.value)) return null;
+  const pipeDiameterMm = elevationPipeDia(g.dia);
+  if (pipeDiameterMm === null) return null;
+  // Collapse the keyword's punctuation so "T/G", "T.G.", "T/C" and "TC"
+  // classify identically. The keyword-less forms are inverts by shape.
+  const keyword = (g.type ?? g.type2 ?? 'INV').toUpperCase().replace(/[\s./]/g, '');
+  const isTopOfGrate = keyword.startsWith('TG') || keyword.startsWith('TC')
+    || keyword.startsWith('TOP') || keyword === 'RIM' || keyword === 'RM'
+    || keyword === 'LID' || keyword.startsWith('GRAT');
+  const rawDirection = g.dir1 ?? g.dir2 ?? g.glued ?? g.dir;
   const direction = rawDirection
     ? (DIR_ALIASES[rawDirection.toUpperCase()] ?? rawDirection.toUpperCase())
     : null;
-  return { type: isTopOfGrate ? 'TG' : 'INV', direction, value: parseFloat(m[4]) };
+  return {
+    type: isTopOfGrate ? 'TG' : 'INV', direction, value: parseFloat(g.value),
+    ...(pipeDiameterMm !== undefined ? { pipeDiameterMm } : {}),
+  };
+}
+
+/**
+ * PR96: a structure's stated size on a line of its own inside its block —
+ * the bare diameter ("1200mm", 087/129/156 schedule cells; "(2400 mmØ)"
+ * already worked via the assemblers' standalone-size test) and the grate
+ * plan size ("600x600mm" / "600mm x 600mm" / "1200mm x 600mm" / "600x600",
+ * 087/129/132/154/184 CB blocks). A grate size is CB evidence, not a
+ * manhole diameter, so it is returned separately and never sizes a precast.
+ * `bare` marks the unit-less schedule-cell form ("MH1 | 1500 | 701.020",
+ * 124): exact inside a structure block/schedule row, but a bare number in
+ * the text layer is not evidence, so text-layer callers refuse `bare`.
+ */
+export interface ParsedStructureSize {
+  diameterMm: number | null;
+  grateMm: [number, number] | null;
+  bare?: true;
+}
+const MH_SIZES = [900, 1200, 1500, 1800, 2400, 3000, 3600];
+const GRATE_SIZE_RE = /^\s*-?\s*(\d{3,4})\s*(?:mm)?\s*[x×]\s*(\d{3,4})\s*(?:mm)?\s*$/i;
+const STANDALONE_DIA_RE = /^\s*(\()?\s*(\d{3,4})\s*(mm)?\s*([ØO])?\s*(\))?\s*$/i;
+export function parseStructureSizeLine(line: string): ParsedStructureSize | null {
+  const grate = GRATE_SIZE_RE.exec(line);
+  if (grate) {
+    const a = parseInt(grate[1], 10), b = parseInt(grate[2], 10);
+    if (a < 300 || a > 1800 || b < 300 || b > 1800) return null;
+    return { diameterMm: null, grateMm: [a, b] };
+  }
+  const m = STANDALONE_DIA_RE.exec(line);
+  if (!m) return null;
+  const dia = parseInt(m[2], 10);
+  if (!MH_SIZES.includes(dia)) return null;
+  const bare = !m[1] && !m[3] && !m[4];
+  return { diameterMm: dia, grateMm: null, ...(bare ? { bare: true as const } : {}) };
 }
 
 // DICL before DI, and the DR/SDR branch so "200mm DR-18 WATERMAIN" keeps its pressure class.
@@ -944,43 +1057,111 @@ export interface ParsedWatermainSpecial {
   quantity: number;
   kind: 'special' | 'valve';
 }
+
+/**
+ * PR96: tapping-sleeve connection callouts (free-wins audit class 8).
+ * The connection names the EXISTING main it taps, so the EX rejection
+ * and the 90-char cap below dropped every one (6 projects, 0 captured;
+ * truth T.S.,T.V.,B. rows $24.3k in 124/139/177). The conjunction is
+ * the guard instead: CONNECT/TIE-IN + TAPPING SLEEVE + an existing-main
+ * size, whole callout. One special per stated new size, named as the
+ * estimator writes it ("300*150 T.S.,T.V.,B."); when the new size is
+ * not stated ("CONNECT TO EXISTING 300mmØ WTM WITH TAPPING SLEEVE AND
+ * VALVE", 177) the capture is still exact about what was stated and
+ * the name says the size is missing. Capture only — the unit price is
+ * SME-gated, so these write costEach-blank and are flagged at pricing
+ * (spreadsheet.ts), never silently priced at anode+thrust.
+ */
+export function parseTappingSleeveConnections(line: string): ParsedWatermainSpecial[] | null {
+  const t = line.trim();
+  if (!/TAPPING\s+SLEEVE/i.test(t)) return null;
+  if (!/\bCONNECT|\bTIE[-\s]?IN\b/i.test(t)) return null;
+  if (/\bSHALL\b|\bTYPICAL\b|\bDETAIL\b/i.test(t)) return null;
+  const ex = /(?:\bEX\.?|\bEXISTING)\s*(\d{2,4})\s*(?:mm)?\s*Ø?/i.exec(t);
+  if (!ex) {
+    return [{ name: 'T.S.,T.V.,B. (sizes not stated)', quantity: 1, kind: 'special' }];
+  }
+  const exDia = parseInt(ex[1], 10);
+  if (exDia < 50 || exDia > 1200) return null;
+  // New-main sizes are the size tokens stated before the existing main
+  // is named ("CONNECT PR. 150Ø PVC FIRELINE AND 100Ø PVC DOMESTIC
+  // WATERMAIN TO EX. 300Ø WATERMAIN WITH TAPPING SLEEVE, VALVE AND
+  // VALVE BOX", 124 — two connections on the one callout).
+  const before = t.slice(0, ex.index);
+  const newDias = [...new Set(
+    [...before.matchAll(/(\d{2,4})\s*(?:mm\s*Ø|mm|Ø)/gi)]
+      .map((m) => parseInt(m[1], 10))
+      .filter((d) => d >= 50 && d <= 600),
+  )];
+  if (newDias.length === 0) {
+    return [{ name: `${exDia} T.S.,T.V.,B. (new size not stated)`, quantity: 1, kind: 'special' }];
+  }
+  return newDias.map((d) => ({ name: `${exDia}*${d} T.S.,T.V.,B.`, quantity: 1, kind: 'special' as const }));
+}
+
+export function parseWatermainSpecials(line: string): ParsedWatermainSpecial[] {
+  const tapping = parseTappingSleeveConnections(line);
+  if (tapping) return tapping;
+  const one = parseWatermainSpecial(line);
+  return one ? [one] : [];
+}
+
 export function parseWatermainSpecial(line: string): ParsedWatermainSpecial | null {
   const t = line.trim();
   if (t.length > 90 || EX_RE.test(t)) return null;
   if (/\bSHALL\b|\bTYPICAL\b|\bDETAIL\b/i.test(t)) return null;
   const qtyM = /^\s*(\d{1,2})\s*[x×]\s+/i.exec(t) || /\b(\d+)\s*[- ]?\s*(?:NO\.?|EA\.?)\b/i.exec(t);
   const quantity = qtyM ? parseInt(qtyM[1], 10) : 1;
+  // PR96 impossible-diameter guard (audit class 12/15): no watermain
+  // fitting is under 50mm — a smaller "size" is a bend angle or a
+  // detail number read as a diameter ("15*11.25 BEND", 079). Valve /
+  // riser / one-lock sizes are additionally capped at 600mm: a larger
+  // figure beside those nouns is a structure diameter, not the fitting.
+  const diaOk = (d: string, cap = 900) => { const n = parseInt(d, 10); return n >= 50 && n <= cap; };
   let m: RegExpExecArray | null;
   if ((m = /(\d{2,4})\s*(?:mm)?\s*[x×*]\s*(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?(TEE|T\.S\.?|TAPPING SLEEVE)/i.exec(t))) {
+    if (!diaOk(m[1]) || !diaOk(m[2])) return null;
     return { name: `${m[1]}*${m[2]} ${/TEE/i.test(m[3]) ? 'TEE' : 'T.S.,T.V.,B.'}`, quantity, kind: 'special' };
   }
   if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?(?:[x×*]\s*)?(90|45|22\.?5|11\.?25)\s*°?\s*BEND/i.exec(t))) {
+    if (!diaOk(m[1])) return null;
     return { name: `${m[1]}*${m[2]} BEND`, quantity, kind: 'special' };
   }
   if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?TEE\b/i.exec(t))) {
+    if (!diaOk(m[1])) return null;
     return { name: `${m[1]} TEE`, quantity, kind: 'special' };
   }
-  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?(?:ONE\s*LOCK|MEGALUG|RESTRAINT)/i.exec(t))) {
+  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?(?:ONE\s*LOCKS?|MEGALUGS?|RESTRAINTS?)\b/i.exec(t))) {
+    if (!diaOk(m[1], 600)) return null;
     return { name: `${m[1]} One Locks`, quantity, kind: 'special' };
   }
   // PR95: plugs/reducers are counted fittings in truth (150 PLUG
   // n=25, 200*150 REDUCER n=7) but had no grammar — capture them.
   if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?[x×*]\s*(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?REDUCER/i.exec(t))) {
+    if (!diaOk(m[1]) || !diaOk(m[2])) return null;
     return { name: `${m[1]}*${m[2]} REDUCER`, quantity, kind: 'special' };
   }
   if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?PLUG\b/i.exec(t))) {
+    if (!diaOk(m[1])) return null;
     return { name: `${m[1]} PLUG`, quantity, kind: 'special' };
   }
   if (/\bTRACER\b/i.test(t) && !/WIRE\s*:/i.test(t)) {
     return { name: 'TRACER', quantity, kind: 'special' };
   }
-  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?(?:GV|GATE\s+VALVE|V&B|VALVE\s*&\s*BOX)\b/i.exec(t))) {
+  // PR96: bare VALVE / VALVE AND BOX (056: "300mmØ VALVE", "100mmØ
+  // VALVE", "300mm GATE VALVE AND BOX" — truth 100×2 + 300×5, pred
+  // 300×1). Size adjacency is the guard: "200mmØ CHECK VALVE IN
+  // CHAMBER" and "VALVE CHAMBER" never match, because the size must
+  // sit immediately before the valve noun.
+  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?(?:GV|V&B|GATE\s+VALVE(?:\s+AND\s+BOX)?|VALVE\s*(?:&|AND)\s*BOX|VALVE(?!\s+CHAMBER\b))\b/i.exec(t))) {
+    if (!diaOk(m[1], 600)) return null;
     return { name: `${m[1]} mm`, quantity, kind: 'valve' };
   }
   if (/\bHYDRANT\b/i.test(t) && !/LEAD/i.test(t)) {
     return { name: 'HYDRANT ASSEMBLY', quantity, kind: 'special' };
   }
-  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?RISER\b/i.exec(t))) {
+  if ((m = /(\d{2,4})\s*(?:mm)?\s*(?:Ø\s*)?RISERS?\b/i.exec(t))) {
+    if (!diaOk(m[1], 600)) return null;
     return { name: `${m[1]}mm RISER`, quantity, kind: 'special' };
   }
   return null;

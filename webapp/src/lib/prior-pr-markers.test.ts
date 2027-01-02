@@ -58,6 +58,9 @@ const MARKERS: Array<[string, string, string]> = [
   ['lib/reconcile.ts', 'cb-enumeration-scope-cap', 'PR97 CB enumeration/EX-hash scope cap'],
   ['lib/reconcile.ts', 'hydrant-existing-only-evidence', 'PR97 hydrant EX/REMOVE-only drop'],
   ['lib/spreadsheet.ts', 'PR97 CB same-type group overwrite guard', 'PR97 CB same-type aggregate at fill'],
+  ['lib/callout-parser.ts', 'PR96: tapping-sleeve connection callouts', 'PR96 tapping-sleeve capture (flag blank, SME price)'],
+  ['lib/callout-parser.ts', 'ELEV_PIPE_DIA', 'PR96 elevation pipe-diameter grammar'],
+  ['lib/spreadsheet.ts', 'PR96 (audit classes 8/12)', 'PR96 blank-cost specials flag'],
 ];
 
 describe('prior-PR markers survive rebases', () => {

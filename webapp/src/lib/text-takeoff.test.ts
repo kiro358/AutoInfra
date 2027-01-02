@@ -288,3 +288,26 @@ describe('assembleTextTakeoff — S4 COL-FRAG rotated fragments (PR58)', () => {
     expect(facts.sewers[0]).toMatchObject({ length: 84, pipeDiameter: 375 });
   });
 });
+
+describe('PR96 grammar batch — text layer wiring', () => {
+  it('attaches pipe-out diameter and the standalone stated size', () => {
+    const facts = assembleTextTakeoff([page([
+      { text: 'STMH 1', x: 400, y: 500 },
+      { text: '1200mm', x: 402, y: 495 },
+      { text: 'TC=247.70', x: 402, y: 490 },
+      { text: 'S Inv=245.34 (200)', x: 402, y: 480 },
+      { text: 'N Inv=245.44 (375)', x: 402, y: 470 },
+    ])], 'T');
+    expect(facts.structures[0]).toMatchObject({
+      diameter: 1200, topElevation: 247.7, lowInvert: 245.34, pipeOutDiameter: 375,
+    });
+  });
+
+  it('does not read a bare unit-less number as a stated size', () => {
+    const facts = assembleTextTakeoff([page([
+      { text: 'STMH 1', x: 400, y: 500 },
+      { text: '1500', x: 402, y: 495 },
+    ])], 'T');
+    expect(facts.structures[0].diameter).toBeNull();
+  });
+});

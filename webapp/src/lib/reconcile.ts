@@ -842,6 +842,11 @@ export function gateWatermainSpecials<T extends { watermain: { pipeDiameter: num
   const hasHydrant = facts.watermainSpecials.some((sp) => /HYDRANT/i.test(sp.specialName));
   const dropped: string[] = [];
   const keep = (name: string): boolean => {
+    // PR96: a tapping sleeve attaches to the EXISTING main by
+    // definition — its first diameter is never a formed watermain on
+    // this job, so the every-diameter rule would drop every captured
+    // connection ("300*150 T.S.,T.V.,B." against a formed 150 main).
+    if (/T\.S\./.test(name)) return true;
     const dias = [...name.matchAll(/\d{2,4}/g)].map((m) => parseInt(m[0], 10)).filter((d) => d >= 50);
     if (dias.length === 0) return true;
     if (dias.every((d) => d <= 50)) return true;
